@@ -8,6 +8,7 @@ package windesk
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"github.com/tailscale/yardparty/rdp"
@@ -17,20 +18,6 @@ import (
 // This file implements rdp.Authenticator with the Windows SSPI Negotiate
 // package, which verifies NLA logons against the local account database
 // (or a domain) without the server ever seeing a password hash.
-
-var (
-	secur32 = windows.NewLazySystemDLL("secur32.dll")
-
-	procAcquireCredentialsHandleW = secur32.NewProc("AcquireCredentialsHandleW")
-	procAcceptSecurityContext     = secur32.NewProc("AcceptSecurityContext")
-	procQueryContextAttributesW   = secur32.NewProc("QueryContextAttributesW")
-	procEncryptMessage            = secur32.NewProc("EncryptMessage")
-	procDecryptMessage            = secur32.NewProc("DecryptMessage")
-	procQuerySecurityContextToken = secur32.NewProc("QuerySecurityContextToken")
-	procDeleteSecurityContext     = secur32.NewProc("DeleteSecurityContext")
-	procFreeCredentialsHandle     = secur32.NewProc("FreeCredentialsHandle")
-	procFreeContextBuffer         = secur32.NewProc("FreeContextBuffer")
-)
 
 const (
 	secpkgCredInbound  = 1
@@ -87,10 +74,8 @@ func (SSPI) NewContext() (rdp.SecurityContext, error) {
 	pkg, _ := windows.UTF16PtrFromString("Negotiate")
 	c := &sspiContext{}
 	var expiry int64
-	r, _, _ := procAcquireCredentialsHandleW.Call(0, uintptr(unsafe.Pointer(pkg)), secpkgCredInbound,
-		0, 0, 0, 0, uintptr(unsafe.Pointer(&c.cred)), uintptr(unsafe.Pointer(&expiry)))
-	if r != secEOK {
-		return nil, fmt.Errorf("AcquireCredentialsHandle: %#x", uint32(r))
+	if r := acquireCredentialsHandle(nil, pkg, secpkgCredInbound, 0, 0, 0, 0, &c.cred, &expiry); r != secEOK {
+		return nil, fmt.Errorf("AcquireCredentialsHandle: %#x", r)
 	}
 	c.haveCred = true
 	return c, nil
@@ -112,26 +97,26 @@ func (c *sspiContext) Accept(token []byte) ([]byte, bool, error) {
 	outDesc := secBufferDesc{count: 1, buffers: &out}
 	var attrs uint32
 	var expiry int64
-	var ctxIn uintptr
+	var ctxIn *secHandle
 	if c.haveCtx {
-		ctxIn = uintptr(unsafe.Pointer(&c.ctx))
+		ctxIn = &c.ctx
 	}
-	r, _, _ := procAcceptSecurityContext.Call(
-		uintptr(unsafe.Pointer(&c.cred)), ctxIn, uintptr(unsafe.Pointer(&inDesc)),
+	r := acceptSecurityContext(
+		&c.cred, ctxIn, &inDesc,
 		ascReqAllocateMemory|ascReqConfidentiality|ascReqIntegrity|ascReqReplayDetect|ascReqSequenceDetect,
-		securityNativeDrep, uintptr(unsafe.Pointer(&c.ctx)), uintptr(unsafe.Pointer(&outDesc)),
-		uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&expiry)))
+		securityNativeDrep, &c.ctx, &outDesc, &attrs, &expiry)
 	var outTok []byte
 	if out.data != nil {
 		outTok = append([]byte(nil), unsafe.Slice(out.data, out.cb)...)
-		procFreeContextBuffer.Call(uintptr(unsafe.Pointer(out.data)))
+		freeContextBuffer(out.data)
+		out.data = nil
 	}
-	switch uint32(r) {
+	switch r {
 	case secEOK:
 		c.haveCtx = true
 		var sz secPkgContextSizes
-		if r, _, _ := procQueryContextAttributesW.Call(uintptr(unsafe.Pointer(&c.ctx)), secpkgAttrSizes, uintptr(unsafe.Pointer(&sz))); r != secEOK {
-			return nil, false, fmt.Errorf("QueryContextAttributes: %#x", uint32(r))
+		if r := queryContextAttributesSizes(&c.ctx, secpkgAttrSizes, &sz); r != secEOK {
+			return nil, false, fmt.Errorf("QueryContextAttributes: %#x", r)
 		}
 		c.trailer = sz.securityTrailer
 		return outTok, true, nil
@@ -143,7 +128,7 @@ func (c *sspiContext) Accept(token []byte) ([]byte, bool, error) {
 	case secELogonDenied:
 		return nil, false, fmt.Errorf("%w: AcceptSecurityContext: SEC_E_LOGON_DENIED", rdp.ErrLogonFailure)
 	default:
-		return nil, false, fmt.Errorf("AcceptSecurityContext: %#x", uint32(r))
+		return nil, false, fmt.Errorf("AcceptSecurityContext: %#x", r)
 	}
 }
 
@@ -161,9 +146,8 @@ func (c *sspiContext) Seal(msg []byte) ([]byte, error) {
 		bufs[1].data = &data[0]
 	}
 	desc := secBufferDesc{count: 2, buffers: &bufs[0]}
-	r, _, _ := procEncryptMessage.Call(uintptr(unsafe.Pointer(&c.ctx)), 0, uintptr(unsafe.Pointer(&desc)), 0)
-	if r != secEOK {
-		return nil, fmt.Errorf("EncryptMessage: %#x", uint32(r))
+	if r := encryptMessage(&c.ctx, 0, &desc, 0); r != secEOK {
+		return nil, fmt.Errorf("EncryptMessage: %#x", r)
 	}
 	return append(tok[:bufs[0].cb], data[:bufs[1].cb]...), nil
 }
@@ -179,35 +163,38 @@ func (c *sspiContext) Unseal(msg []byte) ([]byte, error) {
 	}
 	desc := secBufferDesc{count: 2, buffers: &bufs[0]}
 	var qop uint32
-	r, _, _ := procDecryptMessage.Call(uintptr(unsafe.Pointer(&c.ctx)), uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&qop)))
+	r := decryptMessage(&c.ctx, &desc, 0, &qop)
 	if r != secEOK {
-		return nil, fmt.Errorf("DecryptMessage: %#x", uint32(r))
+		runtime.KeepAlive(buf)
+		return nil, fmt.Errorf("DecryptMessage: %#x", r)
 	}
 	if bufs[1].data == nil {
+		runtime.KeepAlive(buf)
 		return nil, errors.New("DecryptMessage returned no data")
 	}
 	// The plaintext is decrypted in place, within buf.
-	return append([]byte(nil), unsafe.Slice(bufs[1].data, bufs[1].cb)...), nil
+	out := append([]byte(nil), unsafe.Slice(bufs[1].data, bufs[1].cb)...)
+	runtime.KeepAlive(buf)
+	return out, nil
 }
 
 // token returns the Windows access token of the authenticated user.
 // The caller must close it.
 func (c *sspiContext) token() (windows.Token, error) {
 	var t windows.Token
-	r, _, _ := procQuerySecurityContextToken.Call(uintptr(unsafe.Pointer(&c.ctx)), uintptr(unsafe.Pointer(&t)))
-	if r != secEOK {
-		return 0, fmt.Errorf("QuerySecurityContextToken: %#x", uint32(r))
+	if r := querySecurityContextToken(&c.ctx, &t); r != secEOK {
+		return 0, fmt.Errorf("QuerySecurityContextToken: %#x", r)
 	}
 	return t, nil
 }
 
 func (c *sspiContext) Close() error {
 	if c.haveCtx {
-		procDeleteSecurityContext.Call(uintptr(unsafe.Pointer(&c.ctx)))
+		deleteSecurityContext(&c.ctx)
 		c.haveCtx = false
 	}
 	if c.haveCred {
-		procFreeCredentialsHandle.Call(uintptr(unsafe.Pointer(&c.cred)))
+		freeCredentialsHandle(&c.cred)
 		c.haveCred = false
 	}
 	return nil

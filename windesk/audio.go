@@ -24,14 +24,6 @@ import (
 // at 48 kHz for rdp.AudioSource.
 
 var (
-	ole32                = windows.NewLazySystemDLL("ole32.dll")
-	procCoInitializeEx   = ole32.NewProc("CoInitializeEx")
-	procCoUninitialize   = ole32.NewProc("CoUninitialize")
-	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
-	procCoTaskMemFree    = ole32.NewProc("CoTaskMemFree")
-)
-
-var (
 	clsidMMDeviceEnumerator = windows.GUID{Data1: 0xbcde0395, Data2: 0xe52f, Data3: 0x467c, Data4: [8]byte{0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}}
 	iidIMMDeviceEnumerator  = windows.GUID{Data1: 0xa95664d2, Data2: 0x9614, Data3: 0x4f35, Data4: [8]byte{0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}}
 	iidIAudioClient         = windows.GUID{Data1: 0x1cb9ad4c, Data2: 0xdbfa, Data3: 0x4c32, Data4: [8]byte{0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}}
@@ -105,8 +97,8 @@ func (d *Desktop) ReadAudio() ([]byte, error) {
 
 func (ac *audioCapture) loop() {
 	runtime.LockOSThread()
-	procCoInitializeEx.Call(0, coinitMultithreaded)
-	defer procCoUninitialize.Call()
+	coInitializeEx(0, coinitMultithreaded)
+	defer coUninitialize()
 	lastErr := ""
 	for {
 		err := ac.captureOnce()
@@ -127,9 +119,8 @@ func (ac *audioCapture) loop() {
 // (such as the device changing).
 func (ac *audioCapture) captureOnce() error {
 	var enum com
-	if hr, _, _ := procCoCreateInstance.Call(uintptr(unsafe.Pointer(&clsidMMDeviceEnumerator)), 0, clsctxAll,
-		uintptr(unsafe.Pointer(&iidIMMDeviceEnumerator)), uintptr(unsafe.Pointer(&enum))); hr != 0 {
-		return fmt.Errorf("CoCreateInstance(MMDeviceEnumerator): %#x", uint32(hr))
+	if hr := coCreateInstance(&clsidMMDeviceEnumerator, 0, clsctxAll, &iidIMMDeviceEnumerator, &enum); hr != 0 {
+		return fmt.Errorf("CoCreateInstance(MMDeviceEnumerator): %#x", hr)
 	}
 	defer enum.release()
 	var dev com
@@ -146,7 +137,7 @@ func (ac *audioCapture) captureOnce() error {
 	if hr := client.call(vtClientGetMixFormat, uintptr(unsafe.Pointer(&pwfx))); hr != 0 {
 		return fmt.Errorf("GetMixFormat: %#x", hr)
 	}
-	defer procCoTaskMemFree.Call(pwfx)
+	defer coTaskMemFree(pwfx)
 	wf := *(*waveFormatEx)(sysPtr(pwfx))
 	isFloat := wf.FormatTag == waveFormatIEEEFloat
 	if wf.FormatTag == waveFormatExtensible && wf.CbSize >= 22 {

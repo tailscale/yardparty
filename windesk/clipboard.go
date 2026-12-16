@@ -24,29 +24,6 @@ import (
 // therefore runs on one dedicated, OS-locked thread with a message-only
 // window.
 
-var (
-	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
-
-	procOpenClipboard              = user32.NewProc("OpenClipboard")
-	procCloseClipboard             = user32.NewProc("CloseClipboard")
-	procEmptyClipboard             = user32.NewProc("EmptyClipboard")
-	procGetClipboardData           = user32.NewProc("GetClipboardData")
-	procSetClipboardData           = user32.NewProc("SetClipboardData")
-	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
-	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
-	procCreateWindowExW            = user32.NewProc("CreateWindowExW")
-	procPeekMessageW               = user32.NewProc("PeekMessageW")
-	procTranslateMessage           = user32.NewProc("TranslateMessage")
-	procDispatchMessageW           = user32.NewProc("DispatchMessageW")
-	procMsgWaitForMultipleObjects  = user32.NewProc("MsgWaitForMultipleObjects")
-
-	procGlobalAlloc  = kernel32.NewProc("GlobalAlloc")
-	procGlobalFree   = kernel32.NewProc("GlobalFree")
-	procGlobalLock   = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock = kernel32.NewProc("GlobalUnlock")
-	procGlobalSize   = kernel32.NewProc("GlobalSize")
-)
-
 const (
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -101,8 +78,8 @@ func (s *clipService) loop(ready chan struct{}) {
 	}
 	s.event = ev
 	cls, _ := windows.UTF16PtrFromString("STATIC")
-	s.hwnd, _, err = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(cls)), 0, 0, 0, 0, 0, 0, hwndMessage, 0, 0, 0)
-	if s.hwnd == 0 {
+	s.hwnd, err = createWindowEx(0, cls, nil, 0, 0, 0, 0, 0, hwndMessage, 0, 0, 0)
+	if err != nil {
 		s.err = fmt.Errorf("CreateWindowEx: %w", err)
 		close(ready)
 		return
@@ -110,14 +87,13 @@ func (s *clipService) loop(ready chan struct{}) {
 	close(ready)
 	var m msgT
 	for {
-		procMsgWaitForMultipleObjects.Call(1, uintptr(unsafe.Pointer(&s.event)), 0, infinite, qsAllInput)
+		msgWaitForMultipleObjects(1, &s.event, false, infinite, qsAllInput)
 		for {
-			r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, pmRemove)
-			if r == 0 {
+			if !peekMessage(&m, 0, 0, 0, pmRemove) {
 				break
 			}
-			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+			translateMessage(&m)
+			dispatchMessage(&m)
 		}
 		for {
 			select {
@@ -144,9 +120,7 @@ func (s *clipService) do(f func()) {
 func (s *clipService) open() error {
 	var err error
 	for range 10 {
-		var r uintptr
-		r, _, err = procOpenClipboard.Call(s.hwnd)
-		if r != 0 {
+		if err = openClipboard(s.hwnd); err == nil {
 			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -156,8 +130,7 @@ func (s *clipService) open() error {
 
 // ClipboardSequence implements rdp.Clipboard.
 func (d *Desktop) ClipboardSequence() uint32 {
-	r, _, _ := procGetClipboardSequenceNumber.Call()
-	return uint32(r)
+	return getClipboardSequenceNumber()
 }
 
 // ClipboardText implements rdp.Clipboard.
@@ -167,23 +140,23 @@ func (d *Desktop) ClipboardText() (text string, ok bool) {
 		return "", false
 	}
 	s.do(func() {
-		if r, _, _ := procIsClipboardFormatAvailable.Call(cfUnicodeText); r == 0 {
+		if !isClipboardFormatAvailable(cfUnicodeText) {
 			return
 		}
 		if s.open() != nil {
 			return
 		}
-		defer procCloseClipboard.Call()
-		h, _, _ := procGetClipboardData.Call(cfUnicodeText)
+		defer closeClipboard()
+		h := getClipboardData(cfUnicodeText)
 		if h == 0 {
 			return
 		}
-		size, _, _ := procGlobalSize.Call(h)
-		p, _, _ := procGlobalLock.Call(h)
+		size := globalSize(h)
+		p := globalLock(h)
 		if p == 0 {
 			return
 		}
-		defer procGlobalUnlock.Call(h)
+		defer globalUnlock(h)
 		u := unsafe.Slice((*uint16)(globalPtr(p)), size/2)
 		for i, c := range u {
 			if c == 0 {
@@ -204,27 +177,27 @@ func (d *Desktop) SetClipboardText(text string) (seq uint32, err error) {
 	}
 	u := append(utf16.Encode([]rune(text)), 0)
 	s.do(func() {
-		h, _, e := procGlobalAlloc.Call(gmemMoveable, uintptr(len(u)*2))
-		if h == 0 {
+		h, e := globalAlloc(gmemMoveable, uintptr(len(u)*2))
+		if e != nil {
 			err = fmt.Errorf("GlobalAlloc: %w", e)
 			return
 		}
-		p, _, _ := procGlobalLock.Call(h)
+		p := globalLock(h)
 		if p == 0 {
-			procGlobalFree.Call(h)
+			globalFree(h)
 			err = errors.New("GlobalLock failed")
 			return
 		}
 		copy(unsafe.Slice((*uint16)(globalPtr(p)), len(u)), u)
-		procGlobalUnlock.Call(h)
+		globalUnlock(h)
 		if err = s.open(); err != nil {
-			procGlobalFree.Call(h)
+			globalFree(h)
 			return
 		}
-		defer procCloseClipboard.Call()
-		procEmptyClipboard.Call()
-		if r, _, e := procSetClipboardData.Call(cfUnicodeText, h); r == 0 {
-			procGlobalFree.Call(h)
+		defer closeClipboard()
+		emptyClipboard()
+		if _, e := setClipboardData(cfUnicodeText, h); e != nil {
+			globalFree(h)
 			err = fmt.Errorf("SetClipboardData: %w", e)
 			return
 		}

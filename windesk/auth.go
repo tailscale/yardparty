@@ -9,13 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unsafe"
 
 	"github.com/tailscale/yardparty/rdp"
 	"golang.org/x/sys/windows"
 )
-
-var procLogonUserW = windows.NewLazySystemDLL("advapi32.dll").NewProc("LogonUserW")
 
 const (
 	logon32LogonNetwork    = 3
@@ -50,11 +47,8 @@ func Authenticate(domain, user, password string, allowed []string) error {
 		}
 	}
 	var tok windows.Token
-	r, _, e := procLogonUserW.Call(
-		uintptr(unsafe.Pointer(up)), uintptr(unsafe.Pointer(dp)), uintptr(unsafe.Pointer(pp)),
-		logon32LogonNetwork, logon32ProviderDefault, uintptr(unsafe.Pointer(&tok)))
-	if r == 0 {
-		return fmt.Errorf("logon failed: %w", e)
+	if err := logonUser(up, dp, pp, logon32LogonNetwork, logon32ProviderDefault, &tok); err != nil {
+		return fmt.Errorf("logon failed: %w", err)
 	}
 	defer tok.Close()
 

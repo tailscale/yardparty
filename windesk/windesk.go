@@ -14,30 +14,6 @@ import (
 	"unsafe"
 
 	"github.com/tailscale/yardparty/rdp"
-	"golang.org/x/sys/windows"
-)
-
-var (
-	user32 = windows.NewLazySystemDLL("user32.dll")
-	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
-
-	procGetDC                         = user32.NewProc("GetDC")
-	procReleaseDC                     = user32.NewProc("ReleaseDC")
-	procGetSystemMetrics              = user32.NewProc("GetSystemMetrics")
-	procSendInput                     = user32.NewProc("SendInput")
-	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
-	procGetCursorInfo                 = user32.NewProc("GetCursorInfo")
-	procDrawIconEx                    = user32.NewProc("DrawIconEx")
-	procGetIconInfo                   = user32.NewProc("GetIconInfo")
-	procGetKeyState                   = user32.NewProc("GetKeyState")
-
-	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
-	procCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
-	procSelectObject       = gdi32.NewProc("SelectObject")
-	procBitBlt             = gdi32.NewProc("BitBlt")
-	procDeleteDC           = gdi32.NewProc("DeleteDC")
-	procDeleteObject       = gdi32.NewProc("DeleteObject")
-	procGdiFlush           = gdi32.NewProc("GdiFlush")
 )
 
 const (
@@ -56,7 +32,7 @@ var dpiOnce sync.Once
 // and input coordinates use physical pixels.
 func setDPIAware() {
 	dpiOnce.Do(func() {
-		procSetProcessDpiAwarenessContext.Call(dpiAwarenessContextPerMonitorAwareV2)
+		setProcessDpiAwarenessContext(dpiAwarenessContextPerMonitorAwareV2)
 	})
 }
 
@@ -126,19 +102,24 @@ type bitmapInfoHeader struct {
 	ClrImportant  uint32
 }
 
+type bitmapInfo struct {
+	hdr    bitmapInfoHeader
+	colors [2]uint32
+}
+
 func (d *Desktop) setup() error {
-	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
-	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
+	w := getSystemMetrics(smCXScreen)
+	h := getSystemMetrics(smCYScreen)
 	if w == 0 || h == 0 {
 		return errors.New("windesk: no screen")
 	}
 	d.w, d.h = int(w), int(h)
 	d.gdiDesktop = d.t.curName
-	d.screen, _, _ = procGetDC.Call(0)
+	d.screen = getDC(0)
 	if d.screen == 0 {
 		return errors.New("windesk: GetDC failed")
 	}
-	d.memDC, _, _ = procCreateCompatibleDC.Call(d.screen)
+	d.memDC = createCompatibleDC(d.screen)
 	if d.memDC == 0 {
 		return errors.New("windesk: CreateCompatibleDC failed")
 	}
@@ -151,16 +132,13 @@ func (d *Desktop) setup() error {
 	}
 	// BITMAPINFO is the header followed by a color table, which is empty
 	// for 32bpp BI_RGB.
-	var biFull struct {
-		hdr    bitmapInfoHeader
-		colors [1]uint32
-	}
+	var biFull bitmapInfo
 	biFull.hdr = bi
-	d.bmp, _, _ = procCreateDIBSection.Call(d.memDC, uintptr(unsafe.Pointer(&biFull)), 0, uintptr(unsafe.Pointer(&d.bits)), 0, 0)
+	d.bmp = createDIBSection(d.memDC, &biFull, 0, &d.bits, 0, 0)
 	if d.bmp == 0 || d.bits == nil {
 		return errors.New("windesk: CreateDIBSection failed")
 	}
-	procSelectObject.Call(d.memDC, d.bmp)
+	selectObject(d.memDC, d.bmp)
 	d.frame = rdp.Frame{
 		Width:  d.w,
 		Height: d.h,
@@ -171,19 +149,20 @@ func (d *Desktop) setup() error {
 }
 
 func (d *Desktop) teardown() {
+	d.frame = rdp.Frame{}
 	if d.bmp != 0 {
-		procDeleteObject.Call(d.bmp)
-		d.bmp, d.bits = 0, nil
+		d.bits = nil
+		deleteObject(d.bmp)
+		d.bmp = 0
 	}
 	if d.memDC != 0 {
-		procDeleteDC.Call(d.memDC)
+		deleteDC(d.memDC)
 		d.memDC = 0
 	}
 	if d.screen != 0 {
-		procReleaseDC.Call(0, d.screen)
+		releaseDC(0, d.screen)
 		d.screen = 0
 	}
-	d.frame = rdp.Frame{}
 }
 
 // Close releases GDI resources.
@@ -210,16 +189,15 @@ func (d *Desktop) capture() (*rdp.Frame, error) {
 	if f := d.captureDXGI(); f != nil {
 		return f, nil
 	}
-	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
-	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
+	w := getSystemMetrics(smCXScreen)
+	h := getSystemMetrics(smCYScreen)
 	if d.gdiDesktop != d.t.curName || int(w) != d.w || int(h) != d.h {
 		d.teardown()
 		if err := d.setup(); err != nil {
 			return nil, err
 		}
 	}
-	r, _, err := procBitBlt.Call(d.memDC, 0, 0, uintptr(d.w), uintptr(d.h), d.screen, 0, 0, srccopy|captureblt)
-	if r == 0 {
+	if err := bitBlt(d.memDC, 0, 0, int32(d.w), int32(d.h), d.screen, 0, 0, srccopy|captureblt); err != nil {
 		// BitBlt fails while the secure desktop (UAC, lock screen) is
 		// active. Keep showing the last frame.
 		_ = err
@@ -227,7 +205,7 @@ func (d *Desktop) capture() (*rdp.Frame, error) {
 	if d.DrawCursor {
 		d.drawCursor()
 	}
-	procGdiFlush.Call()
+	gdiFlush()
 	d.frame.DirtyValid = false
 	// GDI leaves the X byte as zero; set it so the frame is opaque.
 	pix := d.frame.Pix
@@ -256,7 +234,7 @@ type iconInfo struct {
 
 func (d *Desktop) drawCursor() {
 	ci := cursorInfo{Size: uint32(unsafe.Sizeof(cursorInfo{}))}
-	if r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); r == 0 {
+	if err := getCursorInfo(&ci); err != nil {
 		return
 	}
 	const cursorShowing = 1
@@ -264,19 +242,19 @@ func (d *Desktop) drawCursor() {
 		return
 	}
 	var ii iconInfo
-	if r, _, _ := procGetIconInfo.Call(ci.Cursor, uintptr(unsafe.Pointer(&ii))); r == 0 {
+	if !getIconInfo(ci.Cursor, &ii) {
 		return
 	}
 	if ii.Mask != 0 {
-		procDeleteObject.Call(ii.Mask)
+		deleteObject(ii.Mask)
 	}
 	if ii.Color != 0 {
-		procDeleteObject.Call(ii.Color)
+		deleteObject(ii.Color)
 	}
-	x := int(ci.Pos.X) - int(ii.XHotspot)
-	y := int(ci.Pos.Y) - int(ii.YHotspot)
+	x := int32(ci.Pos.X) - int32(ii.XHotspot)
+	y := int32(ci.Pos.Y) - int32(ii.YHotspot)
 	const diNormal = 3
-	procDrawIconEx.Call(d.memDC, uintptr(x), uintptr(y), ci.Cursor, 0, 0, 0, 0, diNormal)
+	drawIconEx(d.memDC, x, y, ci.Cursor, 0, 0, 0, 0, diNormal)
 }
 
 // INPUT structures for SendInput.
@@ -330,9 +308,12 @@ func sendInputs(in []input) error {
 	if len(in) == 0 {
 		return nil
 	}
-	n, _, err := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
+	n, err := sendInput(uint32(len(in)), &in[0], int32(unsafe.Sizeof(in[0])))
 	if int(n) != len(in) {
-		return fmt.Errorf("SendInput: %v", err)
+		if err != nil {
+			return fmt.Errorf("SendInput: %w", err)
+		}
+		return fmt.Errorf("SendInput: sent %d of %d", n, len(in))
 	}
 	return nil
 }
@@ -438,7 +419,7 @@ func (d *Desktop) syncToggles(flags uint32) {
 		{rdp.ToggleNumLock, 0x90},
 		{rdp.ToggleScrollLock, 0x91},
 	} {
-		st, _, _ := procGetKeyState.Call(uintptr(l.vk))
+		st := getKeyState(int32(l.vk))
 		on := st&1 != 0
 		want := flags&l.flag != 0
 		if on != want {
