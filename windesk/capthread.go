@@ -15,28 +15,44 @@ import (
 	"github.com/tailscale/yardparty/rdp"
 )
 
+// maxPending is the maximum number of dirty rectangles or moves accumulated
+// between snapshots before falling back to a full-frame copy.
+const maxPending = 512
+
+// captureIdleTimeout is how long dxgiCapturer keeps Desktop Duplication active
+// after the most recent snapshot call before pausing until the next snapshot.
+const captureIdleTimeout = 2 * time.Second
+
 // dxgiCapturer runs Desktop Duplication on its own OS thread. The thread
-// blocks in AcquireNextFrame (which costs almost nothing while the screen
-// is idle, unlike polling it) and accumulates changed regions into a
-// shared buffer, from which Capture copies out only what changed. It
+// starts paused until the first snapshot call and pauses again after
+// captureIdleTimeout without a snapshot, so an idle service does no capture.
+// While active it blocks in AcquireNextFrame and accumulates changed regions
+// into a shared buffer, from which Capture copies out only what changed. It
 // follows the input desktop itself, recreating the duplication after
 // desktop switches and mode changes.
 type dxgiCapturer struct {
 	stop chan struct{}
 	done chan struct{}
+	wake chan struct{}
 
-	mu      sync.Mutex
-	ok      bool // duplication is running and pix is current
-	gen     int  // incremented whenever pix is (re)allocated or reset
-	w, h    int
-	pix     []byte
-	pending []image.Rectangle // regions changed since the last snapshot
-	moves   []rdp.Move        // moves since the last snapshot, in order
-	desktop string
+	mu       sync.Mutex
+	ok       bool      // duplication is running and pix is current
+	gen      int       // incremented whenever pix is (re)allocated or reset
+	full     bool      // pending/moves overflowed; next snapshot copies whole frame
+	lastSnap time.Time // time of the most recent snapshot call
+	w, h     int
+	pix      []byte
+	pending  []image.Rectangle // regions changed since the last snapshot
+	moves    []rdp.Move        // moves since the last snapshot, in order
+	desktop  string
 }
 
 func newDXGICapturer() *dxgiCapturer {
-	c := &dxgiCapturer{stop: make(chan struct{}), done: make(chan struct{})}
+	c := &dxgiCapturer{
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+		wake: make(chan struct{}, 1),
+	}
 	go c.loop()
 	return c
 }
@@ -72,6 +88,22 @@ func (c *dxgiCapturer) loop() {
 			return
 		default:
 		}
+		c.mu.Lock()
+		idle := c.lastSnap.IsZero() || time.Since(c.lastSnap) > captureIdleTimeout
+		c.mu.Unlock()
+		if idle {
+			if dx != nil {
+				dx.close()
+				dx = nil
+				setOK(false)
+			}
+			select {
+			case <-c.stop:
+				return
+			case <-c.wake:
+				continue
+			}
+		}
 		f.follow()
 		if dx != nil && f.curName != c.desktop {
 			dx.close() // desktop switched; duplicate the new one
@@ -102,6 +134,7 @@ func (c *dxgiCapturer) loop() {
 				c.pix = make([]byte, dx.w*dx.h*4)
 			}
 			c.gen++ // the first frame from the new duplication is full
+			c.full = false
 			c.pending = c.pending[:0]
 			c.moves = c.moves[:0]
 			c.mu.Unlock()
@@ -116,8 +149,9 @@ func (c *dxgiCapturer) loop() {
 		if err == nil {
 			c.mu.Lock()
 			err = dx.readback(c.pix, dirty)
-			c.pending = append(c.pending, dirty...)
-			c.moves = append(c.moves, moves...)
+			if err == nil {
+				c.recordLocked(dirty, moves)
+			}
 			// Only report ready once pix holds a real frame.
 			c.ok = err == nil
 			c.mu.Unlock()
@@ -131,22 +165,47 @@ func (c *dxgiCapturer) loop() {
 	}
 }
 
+// recordLocked records dirty regions and moves accumulated since the last
+// snapshot. If either list would exceed maxPending, it marks the next
+// snapshot as a full frame and clears both lists so memory stays bounded.
+func (c *dxgiCapturer) recordLocked(dirty []image.Rectangle, moves []rdp.Move) {
+	if c.full {
+		return
+	}
+	if len(c.pending)+len(dirty) > maxPending || len(c.moves)+len(moves) > maxPending {
+		c.full = true
+		c.pending = c.pending[:0]
+		c.moves = c.moves[:0]
+		return
+	}
+	c.pending = append(c.pending, dirty...)
+	c.moves = append(c.moves, moves...)
+}
+
 // snapshot updates dst (owned by the caller, last updated at generation
 // *gen) with the changes since the previous snapshot. It returns false
 // if duplication isn't currently running.
 func (c *dxgiCapturer) snapshot(dst *rdp.Frame, gen *int) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.lastSnap = time.Now()
+	if c.wake != nil {
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+	}
 	if !c.ok {
 		return false
 	}
-	if *gen != c.gen || dst.Width != c.w || dst.Height != c.h {
+	if c.full || *gen != c.gen || dst.Width != c.w || dst.Height != c.h {
 		if dst.Width != c.w || dst.Height != c.h {
 			*dst = rdp.Frame{Width: c.w, Height: c.h, Stride: c.w * 4, Pix: make([]byte, c.w*c.h*4)}
 		}
 		copy(dst.Pix, c.pix)
 		dst.DirtyValid, dst.Dirty, dst.Moves = false, nil, nil
 		*gen = c.gen
+		c.full = false
 		c.pending = c.pending[:0]
 		c.moves = c.moves[:0]
 		return true
