@@ -1,0 +1,205 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux:
+    name: Linux (unit, cross-compile, FreeRDP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and unit tests
+        run: |
+          go vet ./...
+          go test -race -short ./...
+          go build ./cmd/yardparty
+
+      - name: Cross-compile pure-Go targets
+        run: |
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./...
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build ./...
+
+      - name: Install FreeRDP 3 and Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends freerdp3-x11 xvfb
+
+      - name: Run FreeRDP end-to-end test
+        env:
+          YARDPARTY_TEST_FREERDP: "1"
+        run: go test -v -race ./rdp -run TestFreeRDPEndToEnd
+
+  linux-fb:
+    name: Linux (/dev/fb0 and /dev/uinput)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure /dev/fb0 and /dev/uinput are available
+        run: |
+          if [ ! -e /dev/fb0 ]; then
+            if ! sudo modprobe vkms 2>/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+              sudo modprobe vkms
+            fi
+          fi
+          if [ ! -e /dev/uinput ]; then
+            sudo modprobe uinput
+          fi
+          ls -la /dev/fb* /dev/uinput
+          if [ -d /sys/class/graphics/fb0 ]; then
+            cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size /sys/class/graphics/fb0/bits_per_pixel || true
+          fi
+
+      - name: Run fbdesk integration tests
+        run: sudo -E env "PATH=$PATH" YARDPARTY_TEST_FB=1 go test -v -race ./fbdesk
+
+  linux-wayland:
+    name: Linux Wayland (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu, debian-trixie, fedora]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run wldesk tests on Ubuntu (sway and labwc)
+        if: matrix.distro == 'ubuntu'
+        env:
+          YARDPARTY_TEST_WAYLAND: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sway swaybg labwc wl-clipboard
+          sway --version
+          labwc --version
+          go test -v -race ./wldesk
+
+      - name: Run wldesk tests in Debian Trixie container (sway and labwc)
+        if: matrix.distro == 'debian-trixie'
+        run: |
+          CGO_ENABLED=0 go test -c -o wldesk.test ./wldesk
+          docker run --rm -v "$PWD/wldesk.test:/wldesk.test:ro" debian:trixie bash -euo pipefail -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends sway swaybg labwc wl-clipboard
+            sway --version
+            labwc --version
+            YARDPARTY_TEST_WAYLAND=1 /wldesk.test -test.v
+          '
+
+      - name: Run wldesk tests in Fedora container (sway and labwc)
+        if: matrix.distro == 'fedora'
+        run: |
+          CGO_ENABLED=0 go test -c -o wldesk.test ./wldesk
+          docker run --rm -v "$PWD/wldesk.test:/wldesk.test:ro" fedora:latest bash -euo pipefail -c '
+            dnf install -y -q --setopt=install_weak_deps=False sway swaybg labwc wl-clipboard
+            # Copy sway so its cap_sys_nice file capability is dropped inside an unprivileged container.
+            cp /usr/bin/sway /usr/local/bin/sway
+            export PATH="/usr/local/bin:$PATH"
+            sway --version
+            labwc --version
+            YARDPARTY_TEST_WAYLAND=1 /wldesk.test -test.v
+          '
+
+  linux-gnome:
+    name: Linux GNOME (Mutter and PipeWire)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install headless GNOME and PipeWire
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-shell pipewire wireplumber dbus-daemon
+          gnome-shell --version
+          pipewire --version
+
+      - name: Run gnomedesk integration tests
+        env:
+          YARDPARTY_TEST_GNOME: "1"
+        run: go test -v -race ./gnomedesk
+
+  spice-qemu:
+    name: SPICE from QEMU
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install QEMU with SPICE support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-modules-spice
+          qemu-system-x86_64 --version
+
+      - name: Run spicedesk QEMU integration tests
+        env:
+          YARDPARTY_TEST_SPICE: "1"
+        run: go test -v -race ./spicedesk
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet, test, and build
+        run: |
+          go vet ./...
+          go test -v -race ./...
+          go build ./cmd/yardparty
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet, test, and build
+        run: |
+          go vet ./...
+          go test -v -race ./...
+          go build ./cmd/yardparty
