@@ -11,11 +11,6 @@ import (
 	"github.com/tailscale/yardparty/rdp"
 )
 
-var (
-	procGetDIBits = gdi32.NewProc("GetDIBits")
-	procGetObject = gdi32.NewProc("GetObjectW")
-)
-
 type bitmapT struct {
 	Type       int32
 	Width      int32
@@ -34,7 +29,7 @@ func (d *Desktop) Pointer() (st rdp.PointerState, err error) {
 
 func (d *Desktop) pointer() (rdp.PointerState, error) {
 	ci := cursorInfo{Size: uint32(unsafe.Sizeof(cursorInfo{}))}
-	if r, _, err := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); r == 0 {
+	if err := getCursorInfo(&ci); err != nil {
 		return rdp.PointerState{}, err
 	}
 	const cursorShowing = 1
@@ -58,7 +53,7 @@ func (d *Desktop) pointer() (rdp.PointerState, error) {
 // 32) and returns its pixel rows and row stride.
 func (d *Desktop) bitmapBits(hbm uintptr, bpp int) (bits []byte, w, h, stride int, ok bool) {
 	var bm bitmapT
-	if r, _, _ := procGetObject.Call(hbm, unsafe.Sizeof(bm), uintptr(unsafe.Pointer(&bm))); r == 0 {
+	if getObjectBitmap(hbm, int32(unsafe.Sizeof(bm)), &bm) == 0 {
 		return nil, 0, 0, 0, false
 	}
 	w, h = int(bm.Width), int(bm.Height)
@@ -67,10 +62,7 @@ func (d *Desktop) bitmapBits(hbm uintptr, bpp int) (bits []byte, w, h, stride in
 	}
 	stride = ((w*bpp + 31) / 32) * 4
 	bits = make([]byte, stride*h)
-	var bi struct {
-		hdr    bitmapInfoHeader
-		colors [2]uint32
-	}
+	var bi bitmapInfo
 	bi.hdr = bitmapInfoHeader{
 		Size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
 		Width:    int32(w),
@@ -79,8 +71,7 @@ func (d *Desktop) bitmapBits(hbm uintptr, bpp int) (bits []byte, w, h, stride in
 		BitCount: uint16(bpp),
 	}
 	const dibRGBColors = 0
-	r, _, _ := procGetDIBits.Call(d.screen, hbm, 0, uintptr(h), uintptr(unsafe.Pointer(&bits[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors)
-	if int(r) != h {
+	if int(getDIBits(d.screen, hbm, 0, uint32(h), &bits[0], &bi, dibRGBColors)) != h {
 		return nil, 0, 0, 0, false
 	}
 	return bits, w, h, stride, true
@@ -90,15 +81,15 @@ func (d *Desktop) bitmapBits(hbm uintptr, bpp int) (bits []byte, w, h, stride in
 // returns nil (meaning the default arrow) if the cursor can't be read.
 func (d *Desktop) readCursor(hc uintptr) *rdp.PointerShape {
 	var ii iconInfo
-	if r, _, _ := procGetIconInfo.Call(hc, uintptr(unsafe.Pointer(&ii))); r == 0 {
+	if !getIconInfo(hc, &ii) {
 		return nil
 	}
 	defer func() {
 		if ii.Mask != 0 {
-			procDeleteObject.Call(ii.Mask)
+			deleteObject(ii.Mask)
 		}
 		if ii.Color != 0 {
-			procDeleteObject.Call(ii.Color)
+			deleteObject(ii.Color)
 		}
 	}()
 	if ii.Mask == 0 {

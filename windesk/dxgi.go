@@ -23,11 +23,6 @@ import (
 // GPU. The COM interfaces are called directly through their vtables.
 
 var (
-	d3d11                 = windows.NewLazySystemDLL("d3d11.dll")
-	procD3D11CreateDevice = d3d11.NewProc("D3D11CreateDevice")
-)
-
-var (
 	iidIDXGIDevice  = windows.GUID{Data1: 0x54ec77fa, Data2: 0x1377, Data3: 0x44e6, Data4: [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}
 	iidIDXGIOutput1 = windows.GUID{Data1: 0x00cddea8, Data2: 0x939b, Data3: 0x4b83, Data4: [8]byte{0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}}
 	iidTexture2D    = windows.GUID{Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89, Data4: [8]byte{0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}}
@@ -75,10 +70,19 @@ type com uintptr
 
 func sysPtr(addr uintptr) unsafe.Pointer { return unsafe.Add(unsafe.Pointer(nil), addr) }
 
+// call invokes the COM vtable method at index method on o with args.
+//
+//go:uintptrescapes
 func (o com) call(method int, args ...uintptr) uint32 {
+	if len(args) > 15 {
+		panic("com.call: too many arguments")
+	}
 	vtbl := *(*uintptr)(sysPtr(uintptr(o)))
 	fn := *(*uintptr)(sysPtr(vtbl + uintptr(method)*unsafe.Sizeof(uintptr(0))))
-	r, _, _ := syscall.SyscallN(fn, append([]uintptr{uintptr(o)}, args...)...)
+	var a [16]uintptr
+	a[0] = uintptr(o)
+	n := 1 + copy(a[1:], args)
+	r, _, _ := syscall.SyscallN(fn, a[:n]...)
 	return uint32(r)
 }
 
@@ -148,10 +152,9 @@ var errDXGITimeout = errors.New("no new frame")
 func newDupl() (*dupl, error) {
 	d := &dupl{fresh: true}
 	var level uint32
-	hr, _, _ := procD3D11CreateDevice.Call(0, d3dDriverTypeHardware, 0, d3d11CreateBGRASupport, 0, 0,
-		d3d11SDKVersion, uintptr(unsafe.Pointer(&d.device)), uintptr(unsafe.Pointer(&level)), uintptr(unsafe.Pointer(&d.context)))
-	if uint32(hr) != 0 {
-		return nil, fmt.Errorf("D3D11CreateDevice: %#x", uint32(hr))
+	if hr := d3d11CreateDevice(0, d3dDriverTypeHardware, 0, d3d11CreateBGRASupport, 0, 0,
+		d3d11SDKVersion, &d.device, &level, &d.context); hr != 0 {
+		return nil, fmt.Errorf("D3D11CreateDevice: %#x", hr)
 	}
 	ok := false
 	defer func() {

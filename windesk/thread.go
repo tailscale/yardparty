@@ -20,14 +20,6 @@ import (
 // receives input; switching to Winlogon requires running as SYSTEM, so
 // as an ordinary user process it stays on Default.
 
-var (
-	procOpenInputDesktop          = user32.NewProc("OpenInputDesktop")
-	procSetThreadDesktop          = user32.NewProc("SetThreadDesktop")
-	procCloseDesktop              = user32.NewProc("CloseDesktop")
-	procGetUserObjectInformationW = user32.NewProc("GetUserObjectInformationW")
-	procGetThreadDesktop          = user32.NewProc("GetThreadDesktop")
-)
-
 const (
 	uoiName    = 2
 	genericAll = 0x10000000
@@ -48,13 +40,13 @@ type follower struct {
 
 // init records the calling thread's current desktop.
 func (t *follower) init() {
-	h, _, _ := procGetThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
+	h := getThreadDesktop(windows.GetCurrentThreadId())
 	t.curName = desktopName(h)
 }
 
 func (t *follower) close() {
 	if t.cur != 0 {
-		procCloseDesktop.Call(t.cur)
+		closeDesktop(t.cur)
 		t.cur = 0
 	}
 }
@@ -95,7 +87,7 @@ func (t *deskThread) stop() {
 // the thread switched, in which case GDI state must be recreated, and
 // returns the name of the thread's desktop.
 func (t *follower) follow() (switched bool, name string) {
-	h, _, _ := procOpenInputDesktop.Call(0, 0, genericAll)
+	h := openInputDesktop(0, false, genericAll)
 	if h == 0 {
 		// Typically access denied: the input desktop is Winlogon and we
 		// aren't SYSTEM. Stay where we are.
@@ -103,15 +95,15 @@ func (t *follower) follow() (switched bool, name string) {
 	}
 	n := desktopName(h)
 	if n == t.curName {
-		procCloseDesktop.Call(h)
+		closeDesktop(h)
 		return false, n
 	}
-	if r, _, _ := procSetThreadDesktop.Call(h); r == 0 {
-		procCloseDesktop.Call(h)
+	if !setThreadDesktop(h) {
+		closeDesktop(h)
 		return false, t.curName
 	}
 	if t.cur != 0 {
-		procCloseDesktop.Call(t.cur)
+		closeDesktop(t.cur)
 	}
 	t.cur, t.curName = h, n
 	return true, n
@@ -120,8 +112,7 @@ func (t *follower) follow() (switched bool, name string) {
 func desktopName(h uintptr) string {
 	var buf [256]uint16
 	var needed uint32
-	r, _, _ := procGetUserObjectInformationW.Call(h, uoiName, uintptr(unsafe.Pointer(&buf[0])), unsafe.Sizeof(buf), uintptr(unsafe.Pointer(&needed)))
-	if r == 0 {
+	if !getUserObjectInformation(h, uoiName, &buf[0], uint32(unsafe.Sizeof(buf)), &needed) {
 		return ""
 	}
 	return windows.UTF16ToString(buf[:])

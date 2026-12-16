@@ -15,11 +15,6 @@ import (
 // window. Physical displays only support a fixed set of modes, so the
 // result is usually smaller than requested, never larger.
 
-var (
-	procEnumDisplaySettingsW   = user32.NewProc("EnumDisplaySettingsW")
-	procChangeDisplaySettingsW = user32.NewProc("ChangeDisplaySettingsW")
-)
-
 type devMode struct {
 	DeviceName       [32]uint16
 	SpecVersion      uint16
@@ -62,8 +57,8 @@ const (
 func enumMode(i uint32) (devMode, bool) {
 	var dm devMode
 	dm.Size = uint16(unsafe.Sizeof(dm))
-	r, _, _ := procEnumDisplaySettingsW.Call(0, uintptr(i), uintptr(unsafe.Pointer(&dm)))
-	return dm, r != 0
+	ok := enumDisplaySettings(nil, i, &dm)
+	return dm, ok
 }
 
 // bestMode returns the largest mode (by area) that fits within w x h at
@@ -116,8 +111,8 @@ func (d *Desktop) SetSize(w, h int) (err error) {
 		dm.Fields = dmPelsWidth | dmPelsHeight
 		// Flags 0: a dynamic change, not saved to the registry, so a
 		// reboot or RestoreSize undoes it.
-		if r, _, _ := procChangeDisplaySettingsW.Call(uintptr(unsafe.Pointer(&dm)), 0); int32(r) != 0 {
-			err = fmt.Errorf("ChangeDisplaySettings(%dx%d): %d", dm.PelsWidth, dm.PelsHeight, int32(r))
+		if r := changeDisplaySettings(&dm, 0); r != 0 {
+			err = fmt.Errorf("ChangeDisplaySettings(%dx%d): %d", dm.PelsWidth, dm.PelsHeight, r)
 		}
 	})
 	return err
@@ -127,8 +122,8 @@ func (d *Desktop) SetSize(w, h int) (err error) {
 // registry.
 func (d *Desktop) RestoreSize() (err error) {
 	d.t.do(func() {
-		if r, _, _ := procChangeDisplaySettingsW.Call(0, 0); int32(r) != 0 {
-			err = fmt.Errorf("ChangeDisplaySettings(NULL): %d", int32(r))
+		if r := changeDisplaySettings(nil, 0); r != 0 {
+			err = fmt.Errorf("ChangeDisplaySettings(NULL): %d", r)
 		}
 	})
 	return err
