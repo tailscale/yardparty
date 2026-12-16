@@ -30,6 +30,8 @@ type clipState struct {
 	text    string
 	hasText bool
 	ours    string // text we own the selection with
+	oursGen uint64 // incremented by each SetClipboardText call
+	readGen uint64 // incremented on ownership changes to discard stale reads
 }
 
 func (s *session) initClipboard() error {
@@ -45,6 +47,9 @@ func (s *session) initClipboard() error {
 func (s *session) selectionOwnerChanged(opts map[string]dbus.Variant) {
 	if v, ok := opts["session-is-owner"]; ok {
 		if owner, _ := v.Value().(bool); owner {
+			s.mu.Lock()
+			s.clip.readGen++
+			s.mu.Unlock()
 			return // our own SetSelection
 		}
 	}
@@ -59,14 +64,17 @@ func (s *session) selectionOwnerChanged(opts map[string]dbus.Variant) {
 			break
 		}
 	}
+	s.mu.Lock()
+	s.clip.readGen++
+	readGen := s.clip.readGen
 	if mime == "" {
-		s.mu.Lock()
 		s.clip.seq++
 		s.clip.text, s.clip.hasText = "", false
 		s.mu.Unlock()
 		return
 	}
-	go s.readSelection(mime)
+	s.mu.Unlock()
+	go s.readSelection(mime, readGen)
 }
 
 // mimeList extracts the MIME types from a "mime-types" option, which
@@ -83,7 +91,7 @@ func mimeList(v any) []string {
 	return nil
 }
 
-func (s *session) readSelection(mime string) {
+func (s *session) readSelection(mime string, readGen uint64) {
 	var fd dbus.UnixFD
 	if err := s.rd.Call(rdSession+".SelectionRead", 0, mime).Store(&fd); err != nil {
 		log.Printf("gnomedesk: reading clipboard: %v", err)
@@ -99,6 +107,9 @@ func (s *session) readSelection(mime string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.clip.readGen != readGen {
+		return
+	}
 	s.clip.seq++
 	s.clip.text, s.clip.hasText = string(b), true
 }
@@ -115,7 +126,9 @@ func (s *session) selectionTransfer(mime string, serial uint32) {
 	f := os.NewFile(uintptr(fd), "clipboard")
 	f.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err := io.WriteString(f, text)
-	f.Close()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	s.rd.Call(rdSession+".SelectionWriteDone", 0, serial, err == nil)
 }
 
@@ -137,20 +150,34 @@ func (d *Desktop) ClipboardText() (string, bool) {
 func (d *Desktop) SetClipboardText(text string) (uint32, error) {
 	s := d.s
 	s.mu.Lock()
-	enabled := s.clip.enabled
-	s.mu.Unlock()
-	if !enabled {
+	if !s.clip.enabled {
+		s.mu.Unlock()
 		return 0, nil
 	}
+	// Record ours before calling SetSelection because Mutter emits
+	// SelectionOwnerChanged (and a peer may trigger SelectionTransfer)
+	// before SetSelection returns.
+	s.clip.oursGen++
+	oursGen := s.clip.oursGen
+	prevOurs := s.clip.ours
+	s.clip.ours = text
+	s.clip.readGen++
+	s.mu.Unlock()
 	if err := s.rd.Call(rdSession+".SetSelection", 0, map[string]dbus.Variant{
 		"mime-types": dbus.MakeVariant(textMimes),
 	}).Err; err != nil {
+		s.mu.Lock()
+		if s.clip.oursGen == oursGen {
+			s.clip.ours = prevOurs
+		}
+		s.mu.Unlock()
 		return 0, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clip.ours = text
-	s.clip.seq++
-	s.clip.text, s.clip.hasText = text, true
+	if s.clip.oursGen == oursGen {
+		s.clip.seq++
+		s.clip.text, s.clip.hasText = text, true
+	}
 	return s.clip.seq, nil
 }

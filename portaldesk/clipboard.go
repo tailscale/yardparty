@@ -31,7 +31,9 @@ type clipboard struct {
 	seq     uint32
 	text    string
 	hasText bool
-	ours    string
+	ours    string // text we own the selection with
+	oursGen uint64 // incremented by each SetClipboardText call
+	readGen uint64 // incremented on ownership changes to discard stale reads
 }
 
 // initClipboard requests clipboard access for the session, before Start.
@@ -75,6 +77,11 @@ func (s *session) handleClipboardSignal(sig *dbus.Signal) {
 		opts, _ := sig.Body[1].(map[string]dbus.Variant)
 		if v, ok := opts["session_is_owner"]; ok {
 			if owner, _ := v.Value().(bool); owner {
+				s.mu.Lock()
+				if s.clip != nil {
+					s.clip.readGen++
+				}
+				s.mu.Unlock()
 				return
 			}
 		}
@@ -82,18 +89,28 @@ func (s *session) handleClipboardSignal(sig *dbus.Signal) {
 		if v, ok := opts["mime_types"]; ok {
 			mimes = mimeList(v.Value())
 		}
+		mime := ""
 		for _, m := range textMimes {
 			if slices.Contains(mimes, m) {
-				go s.readSelection(m)
-				return
+				mime = m
+				break
 			}
 		}
 		s.mu.Lock()
-		if s.clip != nil {
+		if s.clip == nil {
+			s.mu.Unlock()
+			return
+		}
+		s.clip.readGen++
+		readGen := s.clip.readGen
+		if mime == "" {
 			s.clip.seq++
 			s.clip.text, s.clip.hasText = "", false
+			s.mu.Unlock()
+			return
 		}
 		s.mu.Unlock()
+		go s.readSelection(mime, readGen)
 	case ifaceClipboard + ".SelectionTransfer":
 		if len(sig.Body) != 3 {
 			return
@@ -117,7 +134,7 @@ func mimeList(v any) []string {
 	return nil
 }
 
-func (s *session) readSelection(mime string) {
+func (s *session) readSelection(mime string, readGen uint64) {
 	var fd dbus.UnixFD
 	if err := s.portal.Call(ifaceClipboard+".SelectionRead", 0, s.handle, mime).Store(&fd); err != nil {
 		log.Printf("portaldesk: reading clipboard: %v", err)
@@ -133,12 +150,19 @@ func (s *session) readSelection(mime string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.clip == nil || s.clip.readGen != readGen {
+		return
+	}
 	s.clip.seq++
 	s.clip.text, s.clip.hasText = string(b), true
 }
 
 func (s *session) selectionTransfer(serial uint32) {
 	s.mu.Lock()
+	if s.clip == nil {
+		s.mu.Unlock()
+		return
+	}
 	text := s.clip.ours
 	s.mu.Unlock()
 	var fd dbus.UnixFD
@@ -149,7 +173,9 @@ func (s *session) selectionTransfer(serial uint32) {
 	f := os.NewFile(uintptr(fd), "clipboard")
 	f.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err := io.WriteString(f, text)
-	f.Close()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	s.portal.Call(ifaceClipboard+".SelectionWriteDone", 0, s.handle, serial, err == nil)
 }
 
@@ -186,19 +212,37 @@ func (d *Desktop) ClipboardText() (string, bool) {
 
 // SetClipboardText implements rdp.Clipboard.
 func (d *Desktop) SetClipboardText(text string) (uint32, error) {
-	c := d.clip()
-	if c == nil {
+	s := d.s
+	s.mu.Lock()
+	c := s.clip
+	if c == nil || !c.enabled {
+		s.mu.Unlock()
 		return 0, nil
 	}
-	if err := d.s.portal.Call(ifaceClipboard+".SetSelection", 0, d.s.handle, map[string]dbus.Variant{
+	// Record ours before calling SetSelection because the portal may
+	// emit SelectionOwnerChanged (and a peer may trigger
+	// SelectionTransfer) before SetSelection returns.
+	c.oursGen++
+	oursGen := c.oursGen
+	prevOurs := c.ours
+	c.ours = text
+	c.readGen++
+	s.mu.Unlock()
+	if err := s.portal.Call(ifaceClipboard+".SetSelection", 0, s.handle, map[string]dbus.Variant{
 		"mime_types": dbus.MakeVariant(textMimes),
 	}).Err; err != nil {
+		s.mu.Lock()
+		if c.oursGen == oursGen {
+			c.ours = prevOurs
+		}
+		s.mu.Unlock()
 		return 0, err
 	}
-	d.s.mu.Lock()
-	defer d.s.mu.Unlock()
-	c.ours = text
-	c.seq++
-	c.text, c.hasText = text, true
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.oursGen == oursGen {
+		c.seq++
+		c.text, c.hasText = text, true
+	}
 	return c.seq, nil
 }

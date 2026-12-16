@@ -7,6 +7,8 @@ package gnomedesk
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -274,4 +276,234 @@ func waitForGNOMEFrame(t *testing.T, d *Desktop, wantW, wantH int, timeout time.
 	t.Fatalf("timed out waiting for GNOME frame\ngnome-shell:\n%s\npipewire:\n%s\nwireplumber:\n%s",
 		gsLog.String(), pwLog.String(), wpLog.String())
 	return nil
+}
+
+type fakeBusObject struct {
+	dbus.BusObject
+	call func(method string, args ...any) *dbus.Call
+}
+
+func (f *fakeBusObject) Call(method string, flags dbus.Flags, args ...any) *dbus.Call {
+	return f.call(method, args...)
+}
+
+// TestClipboardTransferBeforeSetSelectionReturns reproduces the race where
+// Mutter broadcasts SelectionOwnerChanged and delivers SelectionTransfer back
+// to the caller before the SetSelection D-Bus reply is processed.
+func TestClipboardTransferBeforeSetSelectionReturns(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		owner    *session
+		nextSer  uint32
+		writeFDs = map[uint32]int{}
+		doneCh   chan struct{}
+		failSet  bool
+	)
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, fd := range writeFDs {
+			syscall.Close(fd)
+		}
+		mu.Unlock()
+	})
+
+	a := &session{clip: clipState{enabled: true}}
+	b := &session{clip: clipState{enabled: true}}
+	deskA := &Desktop{s: a}
+	deskB := &Desktop{s: b}
+
+	makeObj := func(self, peer *session) dbus.BusObject {
+		return &fakeBusObject{
+			call: func(method string, args ...any) *dbus.Call {
+				switch method {
+				case rdSession + ".SetSelection":
+					mu.Lock()
+					if failSet {
+						mu.Unlock()
+						return &dbus.Call{Err: errors.New("SetSelection failed")}
+					}
+					owner = self
+					ch := make(chan struct{})
+					doneCh = ch
+					mu.Unlock()
+
+					// Notify self and peer before returning from SetSelection,
+					// matching Mutter's synchronous owner-changed emission.
+					self.selectionOwnerChanged(map[string]dbus.Variant{
+						"session-is-owner": dbus.MakeVariant(true),
+						"mime-types":       dbus.MakeVariant([]any{textMimes}),
+					})
+					peer.selectionOwnerChanged(map[string]dbus.Variant{
+						"session-is-owner": dbus.MakeVariant(false),
+						"mime-types":       dbus.MakeVariant([]any{textMimes}),
+					})
+					// Wait for the peer's SelectionRead and our SelectionTransfer
+					// to complete before SetSelection returns.
+					select {
+					case <-ch:
+					case <-time.After(5 * time.Second):
+						return &dbus.Call{Err: errors.New("timed out waiting for SelectionTransfer")}
+					}
+					return &dbus.Call{}
+
+				case rdSession + ".SelectionRead":
+					mime := args[0].(string)
+					var fds [2]int
+					if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+						return &dbus.Call{Err: err}
+					}
+					mu.Lock()
+					nextSer++
+					ser := nextSer
+					writeFDs[ser] = fds[1]
+					curOwner := owner
+					mu.Unlock()
+					go curOwner.selectionTransfer(mime, ser)
+					return &dbus.Call{Body: []any{dbus.UnixFD(fds[0])}}
+
+				case rdSession + ".SelectionWrite":
+					ser := args[0].(uint32)
+					mu.Lock()
+					fd, ok := writeFDs[ser]
+					delete(writeFDs, ser)
+					mu.Unlock()
+					if !ok {
+						return &dbus.Call{Err: errors.New("unknown transfer serial")}
+					}
+					return &dbus.Call{Body: []any{dbus.UnixFD(fd)}}
+
+				case rdSession + ".SelectionWriteDone":
+					mu.Lock()
+					ch := doneCh
+					doneCh = nil
+					mu.Unlock()
+					if ch != nil {
+						close(ch)
+					}
+					return &dbus.Call{}
+
+				default:
+					return &dbus.Call{Err: errors.New("unexpected D-Bus method: " + method)}
+				}
+			},
+		}
+	}
+	a.rd = makeObj(a, b)
+	b.rd = makeObj(b, a)
+
+	const fromA = "hello gnome 世界"
+	seqBefore := deskB.ClipboardSequence()
+	if _, err := deskA.SetClipboardText(fromA); err != nil {
+		t.Fatalf("SetClipboardText(A): %v", err)
+	}
+	waitForClipboard(t, deskB, fromA, seqBefore, 2*time.Second)
+
+	const fromB = "reply from mutter peer"
+	seqBefore = deskA.ClipboardSequence()
+	if _, err := deskB.SetClipboardText(fromB); err != nil {
+		t.Fatalf("SetClipboardText(B): %v", err)
+	}
+	waitForClipboard(t, deskA, fromB, seqBefore, 2*time.Second)
+
+	// Verify a failed SetSelection restores the previous owned text and does
+	// not alter the visible clipboard state.
+	mu.Lock()
+	failSet = true
+	mu.Unlock()
+	prevSeq := deskB.ClipboardSequence()
+	if _, err := deskB.SetClipboardText("should fail"); err == nil {
+		t.Fatal("SetClipboardText succeeded, want error")
+	}
+	if got, ok := deskB.ClipboardText(); !ok || got != fromB {
+		t.Fatalf("ClipboardText after failed SetSelection = %q (ok=%v), want %q", got, ok, fromB)
+	}
+	if got := deskB.ClipboardSequence(); got != prevSeq {
+		t.Fatalf("ClipboardSequence after failed SetSelection = %d, want %d", got, prevSeq)
+	}
+	b.mu.Lock()
+	gotOurs := b.clip.ours
+	b.mu.Unlock()
+	if gotOurs != fromB {
+		t.Fatalf("clip.ours after failed SetSelection = %q, want %q", gotOurs, fromB)
+	}
+}
+
+// TestClipboardStaleReadIgnored verifies that a slow SelectionRead from an
+// earlier SelectionOwnerChanged cannot overwrite a newer clipboard value.
+func TestClipboardStaleReadIgnored(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		callNum  int
+		release1 = make(chan struct{})
+		read1End = make(chan struct{})
+	)
+
+	s := &session{clip: clipState{enabled: true}}
+	s.rd = &fakeBusObject{
+		call: func(method string, args ...any) *dbus.Call {
+			if method != rdSession+".SelectionRead" {
+				return &dbus.Call{Err: errors.New("unexpected D-Bus method: " + method)}
+			}
+			var fds [2]int
+			if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+				return &dbus.Call{Err: err}
+			}
+			mu.Lock()
+			callNum++
+			n := callNum
+			mu.Unlock()
+
+			wf := os.NewFile(uintptr(fds[1]), "clipboard-write")
+			if n == 1 {
+				go func() {
+					<-release1
+					_, _ = io.WriteString(wf, "stale text")
+					wf.Close()
+					close(read1End)
+				}()
+			} else {
+				go func() {
+					_, _ = io.WriteString(wf, "fresh text")
+					wf.Close()
+				}()
+			}
+			return &dbus.Call{Body: []any{dbus.UnixFD(fds[0])}}
+		},
+	}
+	d := &Desktop{s: s}
+
+	opts := map[string]dbus.Variant{
+		"session-is-owner": dbus.MakeVariant(false),
+		"mime-types":       dbus.MakeVariant([]any{textMimes}),
+	}
+	s.selectionOwnerChanged(opts)
+	// Wait until the first SelectionRead has been invoked so its pipe is open.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := callNum
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	seqBefore := d.ClipboardSequence()
+	s.selectionOwnerChanged(opts)
+	waitForClipboard(t, d, "fresh text", seqBefore, 2*time.Second)
+
+	// Allow the first, stale read to finish and verify it does not overwrite
+	// the newer text.
+	seqFresh := d.ClipboardSequence()
+	close(release1)
+	<-read1End
+	time.Sleep(50 * time.Millisecond)
+
+	if got, ok := d.ClipboardText(); !ok || got != "fresh text" {
+		t.Fatalf("ClipboardText after stale read = %q (ok=%v), want %q", got, ok, "fresh text")
+	}
+	if got := d.ClipboardSequence(); got != seqFresh {
+		t.Fatalf("ClipboardSequence changed after stale read: got %d, want %d", got, seqFresh)
+	}
 }
