@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // A Hub holds the current Client (the connection to the current helper

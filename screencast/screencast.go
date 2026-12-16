@@ -12,9 +12,9 @@ import (
 	"image"
 	"sync"
 
-	"github.com/bradfitz/yardparty/fanout"
-	"github.com/bradfitz/yardparty/pipewire"
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/fanout"
+	"github.com/tailscale/yardparty/pipewire"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // Capture receives a screencast's frames.

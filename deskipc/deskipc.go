@@ -28,7 +28,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // Request types.

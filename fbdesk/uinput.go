@@ -10,8 +10,8 @@ import (
 	"os"
 	"unsafe"
 
-	"github.com/bradfitz/yardparty/evdev"
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/evdev"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // uinput ioctls (linux/uinput.h). The encodings are the same on amd64,

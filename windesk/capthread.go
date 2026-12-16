@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // dxgiCapturer runs Desktop Duplication on its own OS thread. The thread

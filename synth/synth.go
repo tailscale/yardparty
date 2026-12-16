@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // Desktop is a synthetic rdp.Desktop.

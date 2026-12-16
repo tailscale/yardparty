@@ -14,7 +14,7 @@ import (
 	"log"
 	"sync"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // This file implements the display channel: surfaces, the drawing

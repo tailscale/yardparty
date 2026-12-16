@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bradfitz/yardparty/evdev"
-	"github.com/bradfitz/yardparty/rdp"
-	"github.com/bradfitz/yardparty/screencast"
 	"github.com/godbus/dbus/v5"
+	"github.com/tailscale/yardparty/evdev"
+	"github.com/tailscale/yardparty/rdp"
+	"github.com/tailscale/yardparty/screencast"
 )
 
 const (

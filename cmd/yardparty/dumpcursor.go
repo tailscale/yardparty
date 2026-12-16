@@ -10,7 +10,7 @@ import (
 	"image/png"
 	"os"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 var dumpCursor = flag.String("dump-cursor", "", "if non-empty, write the current cursor shape to this PNG file and exit (debugging)")

@@ -25,8 +25,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bradfitz/yardparty/fanout"
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/fanout"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // Options configures New.

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 func fill(f *rdp.Frame, r image.Rectangle, v byte) {

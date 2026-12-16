@@ -5,7 +5,7 @@
 // and their mapping from RDP input, shared by the Linux backends.
 package evdev
 
-import "github.com/bradfitz/yardparty/rdp"
+import "github.com/tailscale/yardparty/rdp"
 
 // Mouse button codes.
 const (

@@ -29,7 +29,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bradfitz/yardparty/deskipc"
+	"github.com/tailscale/yardparty/deskipc"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"

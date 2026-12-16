@@ -12,7 +12,7 @@ import (
 	"image"
 	"sync"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // maxDirty is the number of accumulated dirty regions beyond which a

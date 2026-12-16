@@ -17,8 +17,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/bradfitz/yardparty/evdev"
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/evdev"
+	"github.com/tailscale/yardparty/rdp"
 	"golang.org/x/sys/unix"
 )
 

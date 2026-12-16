@@ -8,7 +8,7 @@ package windesk
 import (
 	"unsafe"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 var (

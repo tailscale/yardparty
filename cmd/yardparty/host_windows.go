@@ -11,10 +11,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/bradfitz/yardparty/deskipc"
-	"github.com/bradfitz/yardparty/rdp"
-	"github.com/bradfitz/yardparty/windesk"
-	"github.com/bradfitz/yardparty/winsvc"
+	"github.com/tailscale/yardparty/deskipc"
+	"github.com/tailscale/yardparty/rdp"
+	"github.com/tailscale/yardparty/windesk"
+	"github.com/tailscale/yardparty/winsvc"
 )
 
 // runSubcommand handles the service-related subcommands. It reports

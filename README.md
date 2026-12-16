@@ -42,7 +42,7 @@ including the PipeWire client (package `pipewire`), the Wayland client
 ## Using the command
 
 ```
-go install github.com/bradfitz/yardparty/cmd/yardparty@latest
+go install github.com/tailscale/yardparty/cmd/yardparty@latest
 yardparty -listen :3390
 ```
 

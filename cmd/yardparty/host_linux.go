@@ -10,13 +10,13 @@ import (
 	"os"
 	"strings"
 
-	"github.com/bradfitz/yardparty/fbdesk"
-	"github.com/bradfitz/yardparty/gnomedesk"
-	"github.com/bradfitz/yardparty/kdetrust"
-	"github.com/bradfitz/yardparty/kwindesk"
-	"github.com/bradfitz/yardparty/portaldesk"
-	"github.com/bradfitz/yardparty/rdp"
-	"github.com/bradfitz/yardparty/wldesk"
+	"github.com/tailscale/yardparty/fbdesk"
+	"github.com/tailscale/yardparty/gnomedesk"
+	"github.com/tailscale/yardparty/kdetrust"
+	"github.com/tailscale/yardparty/kwindesk"
+	"github.com/tailscale/yardparty/portaldesk"
+	"github.com/tailscale/yardparty/rdp"
+	"github.com/tailscale/yardparty/wldesk"
 )
 
 var (

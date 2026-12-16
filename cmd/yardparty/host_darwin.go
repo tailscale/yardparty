@@ -9,8 +9,8 @@ import (
 	"errors"
 	"log"
 
-	"github.com/bradfitz/yardparty/macdesk"
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/macdesk"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 func newPlatformDesktop() (rdp.Desktop, error) {

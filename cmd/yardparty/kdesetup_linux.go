@@ -14,8 +14,8 @@ import (
 	"strconv"
 	"syscall"
 
-	"github.com/bradfitz/yardparty/kdetrust"
 	"github.com/godbus/dbus/v5"
+	"github.com/tailscale/yardparty/kdetrust"
 )
 
 // kdeSetup implements the "kde-setup" subcommand, which opts this

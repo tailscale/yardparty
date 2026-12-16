@@ -1,4 +1,4 @@
-module github.com/bradfitz/yardparty
+module github.com/tailscale/yardparty
 
 go 1.27.4
 

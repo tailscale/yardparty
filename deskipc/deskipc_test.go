@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bradfitz/yardparty/rdp"
-	"github.com/bradfitz/yardparty/synth"
+	"github.com/tailscale/yardparty/rdp"
+	"github.com/tailscale/yardparty/synth"
 )
 
 func TestRoundTrip(t *testing.T) {

@@ -4,7 +4,7 @@
 package spicedesk
 
 import (
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // Cursor channel messages.

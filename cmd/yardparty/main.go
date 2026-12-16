@@ -24,9 +24,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bradfitz/yardparty/rdp"
-	"github.com/bradfitz/yardparty/spicedesk"
-	"github.com/bradfitz/yardparty/synth"
+	"github.com/tailscale/yardparty/rdp"
+	"github.com/tailscale/yardparty/spicedesk"
+	"github.com/tailscale/yardparty/synth"
 	"tailscale.com/client/local"
 )
 

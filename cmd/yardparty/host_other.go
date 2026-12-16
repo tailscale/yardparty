@@ -8,7 +8,7 @@ package main
 import (
 	"errors"
 
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 func newPlatformDesktop() (rdp.Desktop, error) {

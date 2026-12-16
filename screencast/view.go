@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bradfitz/yardparty/fanout"
-	"github.com/bradfitz/yardparty/rdp"
+	"github.com/tailscale/yardparty/fanout"
+	"github.com/tailscale/yardparty/rdp"
 )
 
 // View is one connection's view of a Capture, implementing the Capture

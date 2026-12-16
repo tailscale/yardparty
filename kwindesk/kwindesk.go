@@ -20,10 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bradfitz/yardparty/evdev"
-	"github.com/bradfitz/yardparty/rdp"
-	"github.com/bradfitz/yardparty/screencast"
-	"github.com/bradfitz/yardparty/wlclient"
+	"github.com/tailscale/yardparty/evdev"
+	"github.com/tailscale/yardparty/rdp"
+	"github.com/tailscale/yardparty/screencast"
+	"github.com/tailscale/yardparty/wlclient"
 )
 
 // Options configures New.
