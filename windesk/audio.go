@@ -152,7 +152,7 @@ func (ac *audioCapture) captureOnce() error {
 		return fmt.Errorf("unsupported mix format: tag %#x, %d bits", wf.FormatTag, wf.BitsPerSample)
 	}
 	const bufferDuration = 2000000 // 200ms in 100ns units
-	if hr := client.call(vtClientInitialize, audclntSharemodeShared, audclntStreamflagsLoopbk, bufferDuration, 0, pwfx, 0); hr != 0 {
+	if hr := client.audioClientInitialize(audclntSharemodeShared, audclntStreamflagsLoopbk, bufferDuration, 0, pwfx, 0); hr != 0 {
 		return fmt.Errorf("IAudioClient.Initialize: %#x", hr)
 	}
 	var capture com
@@ -216,6 +216,23 @@ func (ac *audioCapture) captureOnce() error {
 			ac.mu.Unlock()
 		}
 	}
+}
+
+// audioClientInitialize invokes IAudioClient::Initialize on c.
+// On 32-bit Windows, the 64-bit REFERENCE_TIME arguments are lowered into
+// little-endian (low, high) 32-bit stack arguments per the x86 stdcall ABI.
+func (c com) audioClientInitialize(shareMode, streamFlags uint32, bufferDuration, periodicity int64, format, sessionGUID uintptr) uint32 {
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		return c.call(vtClientInitialize,
+			uintptr(shareMode), uintptr(streamFlags),
+			uintptr(uint32(bufferDuration)), uintptr(uint32(uint64(bufferDuration)>>32)),
+			uintptr(uint32(periodicity)), uintptr(uint32(uint64(periodicity)>>32)),
+			format, sessionGUID)
+	}
+	return c.call(vtClientInitialize,
+		uintptr(shareMode), uintptr(streamFlags),
+		uintptr(bufferDuration), uintptr(periodicity),
+		format, sessionGUID)
 }
 
 // sample returns channel c of a frame as a 16-bit sample.
