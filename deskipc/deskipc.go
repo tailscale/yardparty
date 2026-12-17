@@ -27,9 +27,24 @@ import (
 	"image"
 	"io"
 	"sync"
+	"time"
 
+	"github.com/tailscale/yardparty/notify"
 	"github.com/tailscale/yardparty/rdp"
 )
+
+// NoticeHandler is an optional interface that a Desktop passed to Serve
+// may implement to handle remote observation banner updates. If not
+// implemented, Serve manages a local notify.Banner directly.
+type NoticeHandler interface {
+	SetNotice(*notify.Notice) error
+}
+
+// Observer is implemented by desktops (such as Hub proxies) that forward
+// persistent observation banners to a remote helper process.
+type Observer interface {
+	Observe(notify.Notice) (io.Closer, error)
+}
 
 // Request types.
 const (
@@ -45,6 +60,7 @@ const (
 	reqSetSize   = 10
 	reqRestore   = 11
 	reqAudio     = 12
+	reqSetNotice = 13
 )
 
 const (
@@ -149,12 +165,18 @@ func Serve(rw io.ReadWriter, desk rdp.Desktop) error {
 	r := bufio.NewReaderSize(rw, 64<<10)
 	w := bufio.NewWriterSize(rw, 256<<10)
 	views := map[uint32]*viewState{}
+	var activeBanner *notify.Banner
+	defer func() {
+		if activeBanner != nil {
+			activeBanner.Close()
+		}
+	}()
 	for {
 		typ, payload, err := readMsg(r)
 		if err != nil {
 			return err
 		}
-		resp, err := handle(desk, views, typ, payload)
+		resp, err := handle(desk, views, &activeBanner, typ, payload)
 		if err != nil {
 			if werr := writeMsg(w, statusErr, []byte(err.Error())); werr != nil {
 				return werr
@@ -179,7 +201,7 @@ type viewState struct {
 	dirtyValid bool
 }
 
-func handle(desk rdp.Desktop, views map[uint32]*viewState, typ byte, payload []byte) ([]byte, error) {
+func handle(desk rdp.Desktop, views map[uint32]*viewState, activeBanner **notify.Banner, typ byte, payload []byte) ([]byte, error) {
 	d := &dec{b: payload}
 	e := &enc{}
 	switch typ {
@@ -348,6 +370,40 @@ func handle(desk rdp.Desktop, views map[uint32]*viewState, typ byte, payload []b
 			return nil, rz.SetSize(w, h)
 		}
 		return nil, rz.RestoreSize()
+	case reqSetNotice:
+		active := d.bool()
+		var n *notify.Notice
+		if active {
+			v := notify.Notice{
+				Title:   string(d.bytes()),
+				Message: string(d.bytes()),
+				Timeout: time.Duration(d.u64()),
+			}
+			n = &v
+		}
+		if d.err != nil {
+			return nil, d.err
+		}
+		if nh, ok := desk.(NoticeHandler); ok {
+			return nil, nh.SetNotice(n)
+		}
+		if n == nil {
+			if *activeBanner != nil {
+				err := (*activeBanner).Close()
+				*activeBanner = nil
+				return nil, err
+			}
+			return nil, nil
+		}
+		if *activeBanner != nil {
+			return nil, (*activeBanner).Update(*n)
+		}
+		b, err := notify.Observe(*n)
+		if err != nil {
+			return nil, err
+		}
+		*activeBanner = b
+		return nil, nil
 	default:
 		return nil, fmt.Errorf("unknown request type %d", typ)
 	}
@@ -654,4 +710,20 @@ func (c *Client) ReadAudio() ([]byte, error) {
 		return nil, err
 	}
 	return append([]byte(nil), resp...), nil
+}
+
+// SetNotice asks the helper process to display n on the interactive
+// desktop, or to dismiss the active banner when n is nil.
+func (c *Client) SetNotice(n *notify.Notice) error {
+	e := &enc{}
+	if n == nil {
+		e.bool(false)
+	} else {
+		e.bool(true)
+		e.bytes([]byte(n.Title))
+		e.bytes([]byte(n.Message))
+		e.u64(uint64(n.Timeout))
+	}
+	_, err := c.call(reqSetNotice, e.b)
+	return err
 }
