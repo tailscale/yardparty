@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tailscale/yardparty/notify"
 	"github.com/tailscale/yardparty/rdp"
 	"github.com/tailscale/yardparty/synth"
 )
@@ -220,5 +221,77 @@ func TestAudio(t *testing.T) {
 	}
 	if len(pcm) < 48000*4*40/1000 || len(pcm)%4 != 0 {
 		t.Fatalf("got %d bytes of audio after 50ms", len(pcm))
+	}
+}
+
+type notifyDesktop struct {
+	*synth.Desktop
+	got chan *notify.Notice
+}
+
+func (d *notifyDesktop) SetNotice(n *notify.Notice) error {
+	d.got <- n
+	return nil
+}
+
+func TestObserve(t *testing.T) {
+	a, b := net.Pipe()
+	desk := &notifyDesktop{
+		Desktop: synth.New(64, 64),
+		got:     make(chan *notify.Notice, 4),
+	}
+	go Serve(a, desk)
+	hub := NewHub()
+	c := NewClient(b)
+	defer c.Close()
+	hub.Set(c)
+
+	want := notify.Notice{
+		Title:   "Your screen is being observed",
+		Message: "192.168.1.206",
+	}
+	obs1, err := hub.Observe(want)
+	if err != nil {
+		t.Fatalf("hub.Observe: %v", err)
+	}
+	select {
+	case got := <-desk.got:
+		if got == nil || *got != want {
+			t.Fatalf("first SetNotice = %+v, want %+v", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first SetNotice")
+	}
+
+	// Connecting a replacement helper re-applies the active notice.
+	a2, b2 := net.Pipe()
+	desk2 := &notifyDesktop{
+		Desktop: synth.New(64, 64),
+		got:     make(chan *notify.Notice, 4),
+	}
+	go Serve(a2, desk2)
+	c2 := NewClient(b2)
+	defer c2.Close()
+	hub.Set(c2)
+	select {
+	case got := <-desk2.got:
+		if got == nil || *got != want {
+			t.Fatalf("re-applied SetNotice = %+v, want %+v", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for re-applied SetNotice")
+	}
+
+	// Closing the last observer dismisses the banner.
+	if err := obs1.Close(); err != nil {
+		t.Fatalf("obs1.Close: %v", err)
+	}
+	select {
+	case got := <-desk2.got:
+		if got != nil {
+			t.Fatalf("close SetNotice = %+v, want nil", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for clear SetNotice")
 	}
 }

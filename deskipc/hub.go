@@ -5,10 +5,13 @@ package deskipc
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/tailscale/yardparty/notify"
 	"github.com/tailscale/yardparty/rdp"
 )
 
@@ -17,12 +20,23 @@ import (
 // changes. While no helper is connected, desktops keep returning their
 // last frame, so RDP connections survive the gap.
 type Hub struct {
-	mu   sync.Mutex
-	cur  *Client
-	gen  uint64        // incremented on each Set
-	wake chan struct{} // closed and replaced on each Set
+	mu        sync.Mutex
+	cur       *Client
+	gen       uint64        // incremented on each Set
+	wake      chan struct{} // closed and replaced on each Set
+	observers []*hubObserver
+
+	// noticeMu serializes SetNotice RPCs so a re-apply goroutine started by
+	// Set cannot deliver a stale notice after a concurrent Close cleared it.
+	noticeMu sync.Mutex
 
 	nextView atomic.Uint32
+}
+
+type hubObserver struct {
+	hub    *Hub
+	notice notify.Notice
+	closed bool
 }
 
 // NewHub returns an empty Hub.
@@ -30,14 +44,40 @@ func NewHub() *Hub {
 	return &Hub{wake: make(chan struct{})}
 }
 
-// Set makes c (which may be nil) the current client.
+// Set makes c (which may be nil) the current client. If any observation
+// banners are active on h, the new client is immediately updated with the
+// current banner.
 func (h *Hub) Set(c *Client) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.cur = c
 	h.gen++
 	close(h.wake)
 	h.wake = make(chan struct{})
+	hasObs := len(h.observers) > 0
+	h.mu.Unlock()
+	if c != nil && hasObs {
+		go h.syncNotice(c)
+	}
+}
+
+func (h *Hub) syncNotice(target *Client) error {
+	h.noticeMu.Lock()
+	defer h.noticeMu.Unlock()
+	h.mu.Lock()
+	c := h.cur
+	if target != nil && c != target {
+		h.mu.Unlock()
+		return nil
+	}
+	if c != nil && c.Broken() {
+		c = nil
+	}
+	notice := h.combinedNoticeLocked()
+	h.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	return c.SetNotice(notice)
 }
 
 // current returns the current client (nil if none or broken) and its
@@ -71,6 +111,56 @@ func (h *Hub) waitClient(d time.Duration) (*Client, uint64) {
 // NewDesktop returns an rdp.Desktop backed by the hub's current client.
 func (h *Hub) NewDesktop() (rdp.Desktop, error) {
 	return &proxy{hub: h, view: h.nextView.Add(1)}, nil
+}
+
+// Observe displays a persistent observation banner on the helper's
+// interactive desktop until the returned io.Closer is closed. If the
+// helper restarts while the observation is active, the banner is
+// automatically re-applied to the new helper.
+func (h *Hub) Observe(n notify.Notice) (io.Closer, error) {
+	obs := &hubObserver{hub: h, notice: n}
+	h.mu.Lock()
+	h.observers = append(h.observers, obs)
+	h.mu.Unlock()
+	if err := h.syncNotice(nil); err != nil {
+		obs.Close()
+		return nil, err
+	}
+	return obs, nil
+}
+
+func (o *hubObserver) Close() error {
+	h := o.hub
+	h.mu.Lock()
+	if o.closed {
+		h.mu.Unlock()
+		return nil
+	}
+	o.closed = true
+	for i, cur := range h.observers {
+		if cur == o {
+			h.observers = append(h.observers[:i], h.observers[i+1:]...)
+			break
+		}
+	}
+	h.mu.Unlock()
+	return h.syncNotice(nil)
+}
+
+func (h *Hub) combinedNoticeLocked() *notify.Notice {
+	if len(h.observers) == 0 {
+		return nil
+	}
+	n := h.observers[len(h.observers)-1].notice
+	if len(h.observers) > 1 {
+		extra := len(h.observers) - 1
+		if n.Message != "" {
+			n.Message = fmt.Sprintf("%s (+%d more)", n.Message, extra)
+		} else {
+			n.Message = fmt.Sprintf("%d observers", len(h.observers))
+		}
+	}
+	return &n
 }
 
 // proxy is an rdp.Desktop, rdp.PointerSource and rdp.Clipboard that
@@ -221,4 +311,8 @@ func (p *proxy) ReadAudio() ([]byte, error) {
 		return nil, nil
 	}
 	return pcm, nil
+}
+
+func (p *proxy) Observe(n notify.Notice) (io.Closer, error) {
+	return p.hub.Observe(n)
 }

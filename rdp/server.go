@@ -40,6 +40,11 @@ type Server struct {
 	// should see. Returning an error rejects the connection.
 	NewSession func(*ConnInfo) (Desktop, error)
 
+	// OnSessionEnd, if non-nil, is called after a session created by
+	// NewSession closes. It receives the same *ConnInfo pointer passed
+	// to NewSession.
+	OnSessionEnd func(*ConnInfo)
+
 	// FrameInterval is the minimum time between screen captures. If zero,
 	// 33ms is used.
 	FrameInterval time.Duration
@@ -100,6 +105,7 @@ type conn struct {
 
 	shareID uint32
 	sp      sessionParams
+	ci      *ConnInfo
 	desk    Desktop
 	nla     *nlaResult // non-nil if the client authenticated with NLA
 
@@ -194,6 +200,9 @@ func (s *Server) ServeConn(nc net.Conn) error {
 	}
 	if c.desk != nil {
 		c.desk.Close()
+		if c.s.OnSessionEnd != nil {
+			c.s.OnSessionEnd(c.ci)
+		}
 	}
 	if c.nla != nil {
 		c.nla.ctx.Close()
@@ -347,6 +356,7 @@ func (c *conn) serve() error {
 		c.write(x224Data(disconnectProviderUltimatum()))
 		return fmt.Errorf("session rejected for user %q: %w", info.user, err)
 	}
+	c.ci = ci
 	c.desk = desk
 	c.s.logf("rdp: %v: session started for user %q (client %q)", nc.RemoteAddr(), info.user, cd.clientName)
 

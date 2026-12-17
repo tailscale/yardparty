@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -22,8 +23,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/tailscale/yardparty/deskipc"
+	"github.com/tailscale/yardparty/notify"
 	"github.com/tailscale/yardparty/rdp"
 	"github.com/tailscale/yardparty/spicedesk"
 	"github.com/tailscale/yardparty/synth"
@@ -105,7 +109,9 @@ func main() {
 			return spicedesk.New(spicedesk.Options{Addr: *spiceAddr, Password: os.Getenv("YARDPARTY_SPICE_PASSWORD")})
 		}
 	}
-	log.Fatal(serve(newDesktop))
+	notify.RunMain(func() {
+		log.Fatal(serve(newDesktop))
+	})
 }
 
 // defaultExp is a comma-separated list of debugging experiments baked
@@ -146,18 +152,43 @@ func serve(newDesktop func() (rdp.Desktop, error)) error {
 		if requireAuth && !*noNLA {
 			nla = nlaAuthenticator()
 		}
+		var obsMu sync.Mutex
+		obsByConn := map[*rdp.ConnInfo]io.Closer{}
 		return &rdp.Server{
 			NLA:        nla,
 			TLSConfig:  tlsConfig,
 			Verbose:    *verbose,
 			Experiment: *expFlag + "," + defaultExp,
 			NewSession: func(ci *rdp.ConnInfo) (rdp.Desktop, error) {
+				var who string
 				if requireAuth {
-					if err := authorize(ci); err != nil {
+					var err error
+					who, err = authorize(ci)
+					if err != nil {
 						return nil, err
 					}
 				}
-				return newDesktop()
+				d, err := newDesktop()
+				if err != nil {
+					return nil, err
+				}
+				if !*useSynth && *spiceAddr == "" {
+					if obs := startObserve(d, ci, who); obs != nil {
+						obsMu.Lock()
+						obsByConn[ci] = obs
+						obsMu.Unlock()
+					}
+				}
+				return d, nil
+			},
+			OnSessionEnd: func(ci *rdp.ConnInfo) {
+				obsMu.Lock()
+				obs := obsByConn[ci]
+				delete(obsByConn, ci)
+				obsMu.Unlock()
+				if obs != nil {
+					obs.Close()
+				}
 			},
 		}
 	}
@@ -187,21 +218,63 @@ var tsLocal local.Client
 // authorize decides whether a connection may control the desktop: a
 // Tailscale peer whose login is in -tailscale-users is allowed
 // regardless of its RDP credentials; otherwise the platform checks
-// them.
-func authorize(ci *rdp.ConnInfo) error {
+// them. It returns the matched Tailscale login name, if any.
+func authorize(ci *rdp.ConnInfo) (string, error) {
 	if *tsUsers != "" {
 		user, err := tailscaleUser(&tsLocal, ci.RemoteAddr.String())
 		if err == nil {
 			for _, u := range strings.Split(*tsUsers, ",") {
 				if u = strings.TrimSpace(u); u != "" && strings.EqualFold(u, user) {
 					log.Printf("authorized %v as Tailscale user %s", ci.RemoteAddr, user)
-					return nil
+					return user, nil
 				}
 			}
 			log.Printf("Tailscale user %s (%v) is not in -tailscale-users", user, ci.RemoteAddr)
 		}
 	}
-	return authenticate(ci)
+	return "", authenticate(ci)
+}
+
+func startObserve(d rdp.Desktop, ci *rdp.ConnInfo, tsUser string) io.Closer {
+	n := notify.Notice{Message: peerLabel(ci, tsUser)}
+	var (
+		obs io.Closer
+		err error
+	)
+	if ob, ok := d.(deskipc.Observer); ok {
+		obs, err = ob.Observe(n)
+	} else {
+		obs, err = notify.Observe(n)
+	}
+	if err != nil {
+		if *verbose {
+			log.Printf("notify: %v", err)
+		}
+		return nil
+	}
+	return obs
+}
+
+func peerLabel(ci *rdp.ConnInfo, tsUser string) string {
+	host := ""
+	if ci.RemoteAddr != nil {
+		host = ci.RemoteAddr.String()
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+	}
+	who := tsUser
+	if who == "" {
+		who = ci.User
+	}
+	switch {
+	case who != "" && host != "":
+		return fmt.Sprintf("%s (%s)", who, host)
+	case who != "":
+		return who
+	default:
+		return host
+	}
 }
 
 func allowedUsers() []string {
