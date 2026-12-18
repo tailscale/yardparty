@@ -134,6 +134,7 @@ var (
 	bannerWindows = map[uintptr]*bannerState{}
 	activeBanner  uintptr
 	activeDone    chan struct{}
+	bannerClosing bool // whether applyNotice asked activeBanner to close
 )
 
 func mustUTF16Ptr(s string) *uint16 {
@@ -151,6 +152,7 @@ func applyNotice(n *Notice) error {
 		bannerMu.Lock()
 		hwnd := activeBanner
 		done := activeDone
+		bannerClosing = hwnd != 0
 		bannerMu.Unlock()
 		if hwnd != 0 {
 			postMessage(hwnd, wmBannerDestroy, 0, 0)
@@ -403,7 +405,13 @@ func bannerWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		updateWindow(hwnd)
 		return 0
 	case wmBannerDestroy:
-		destroyWindow(hwnd)
+		// Like WM_CLOSE, ignore requests that did not come from applyNotice.
+		bannerMu.Lock()
+		closing := bannerClosing && activeBanner == hwnd
+		bannerMu.Unlock()
+		if closing {
+			destroyWindow(hwnd)
+		}
 		return 0
 	case wmPaint:
 		var ps paintStruct
@@ -429,12 +437,31 @@ func bannerWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if activeBanner == hwnd {
 			activeBanner = 0
 			activeDone = nil
+			if !bannerClosing {
+				go bannerLost()
+			}
+			bannerClosing = false
 		}
 		bannerMu.Unlock()
 		postQuitMessage(0)
 		return 0
 	default:
 		return defWindowProc(hwnd, msg, wParam, lParam)
+	}
+}
+
+// bannerLost marks every open Banner as lost.
+// It is called when the banner window is destroyed
+// while observers are still registered.
+func bannerLost() {
+	regMu.Lock()
+	defer regMu.Unlock()
+	for _, b := range banners {
+		select {
+		case <-b.lost:
+		default:
+			close(b.lost)
+		}
 	}
 }
 

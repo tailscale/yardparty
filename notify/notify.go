@@ -52,6 +52,7 @@ type Banner struct {
 	id     uint64
 	notice Notice
 	closed bool
+	lost   chan struct{} // closed when the on-screen warning is lost
 }
 
 var (
@@ -76,13 +77,21 @@ func Observe(n Notice) (*Banner, error) {
 	defer regMu.Unlock()
 
 	nextID++
-	b := &Banner{id: nextID, notice: n}
+	b := &Banner{id: nextID, notice: n, lost: make(chan struct{})}
 	banners = append(banners, b)
 	if err := syncActiveLocked(); err != nil {
 		banners = banners[:len(banners)-1]
 		return nil, err
 	}
 	return b, nil
+}
+
+// Lost returns a channel that is closed if the on-screen warning goes away
+// while b is still open, such as when its window is destroyed.
+// The remote session that b stands for should then end.
+// Only Windows detects this.
+func (b *Banner) Lost() <-chan struct{} {
+	return b.lost
 }
 
 // Update changes the notice displayed for b while keeping it active.

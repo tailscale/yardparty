@@ -78,6 +78,16 @@ func TestObserveBanner(t *testing.T) {
 		t.Fatalf("banner closed on external WM_CLOSE: got %#x, want %#x", hwndAfterClose, hwnd1)
 	}
 
+	// Neither must the private destroy message when sent by someone else.
+	postMessage(hwnd1, wmBannerDestroy, 0, 0)
+	time.Sleep(100 * time.Millisecond)
+	bannerMu.Lock()
+	hwndAfterDestroy := activeBanner
+	bannerMu.Unlock()
+	if hwndAfterDestroy != hwnd1 {
+		t.Fatalf("banner closed on external destroy message: got %#x, want %#x", hwndAfterDestroy, hwnd1)
+	}
+
 	// A second concurrent observer updates the existing window in place.
 	b2, err := Observe(Notice{Message: "alice@example.com (100.64.1.2)"})
 	if err != nil {
@@ -151,4 +161,33 @@ func TestBannerDisplayChange(t *testing.T) {
 		}
 	}
 	t.Fatalf("banner is at %+v after WM_DISPLAYCHANGE, want %+v", got, want)
+}
+
+// TestBannerLost checks that Lost reports a banner window that goes away
+// while its observer is still open.
+func TestBannerLost(t *testing.T) {
+	b, err := Observe(Notice{Message: "192.168.1.206"})
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	defer b.Close()
+
+	select {
+	case <-b.Lost():
+		t.Fatal("banner reported lost while its window exists")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The window procedure treats WM_DESTROY as the end of the window,
+	// which also ends the thread that owns it.
+	bannerMu.Lock()
+	hwnd := activeBanner
+	bannerMu.Unlock()
+	postMessage(hwnd, wmDestroy, 0, 0)
+
+	select {
+	case <-b.Lost():
+	case <-time.After(5 * time.Second):
+		t.Fatal("banner not reported lost after its window was destroyed")
+	}
 }
