@@ -45,6 +45,7 @@ const (
 	gfxCodecCAVideo      = 0x0003 // RemoteFX
 	gfxCodecPlanar       = 0x000A
 	gfxCodecProgressive  = 0x0009
+	gfxCodecAVC420       = 0x000B
 
 	gfxWireToSurface2 = 0x0002
 )
@@ -54,7 +55,8 @@ const (
 	gfxCapVersion8    = 0x00080004
 	gfxCapVersion81   = 0x00080105
 	gfxCapVersion10   = 0x000A0002
-	gfxCapsAVCDisable = 0x20
+	gfxCapsAVC420     = 0x10 // version 8.1: the client decodes AVC420
+	gfxCapsAVCDisable = 0x20 // version 10: the client doesn't decode AVC
 
 	gfxPixelFormatXRGB = 0x20
 	gfxSurfaceID       = 1
@@ -80,6 +82,7 @@ type gfxHandler struct {
 	mu         sync.Mutex
 	capsDone   bool   // caps confirmed; surfaces may be created
 	version    uint32 // confirmed capability version
+	avc        bool   // the client decodes AVC420 and the desktop has H.264
 	surfaceW   int    // size of the current surface; 0 if none
 	surfaceH   int
 	gen        int // incremented when a new surface is created
@@ -88,6 +91,7 @@ type gfxHandler struct {
 	sentAny    bool
 	suspendAck bool // client asked not to wait for acknowledgements
 	lastAckAt  time.Time
+	rtt        time.Duration // shortest time from a frame to its acknowledgement
 
 	// Statistics, logged periodically when verbose.
 	sentAt     map[uint32]time.Time // send time of unacknowledged frames
@@ -175,7 +179,11 @@ const gfxMaxMessage = 64000
 
 // send sends a sequence of whole GFX PDUs, batching them into messages
 // of at most gfxMaxMessage bytes at PDU boundaries.
-func (g *gfxHandler) send(pdus []byte) error {
+func (g *gfxHandler) send(pdus []byte) error { return g.sendBulk(pdus, false) }
+
+// sendBulk is send, and with stored set it doesn't try to compress the
+// PDUs, for data that is compressed already.
+func (g *gfxHandler) sendBulk(pdus []byte, stored bool) error {
 	// The compressor's history must match the order of messages on the
 	// channel, so compress and send under one lock.
 	g.sendMu.Lock()
@@ -190,7 +198,7 @@ func (g *gfxHandler) send(pdus []byte) error {
 		}
 		var seg []byte
 		if g.zgfx != nil {
-			seg = g.zgfx.segment(msg)
+			seg = g.zgfx.segment(msg, stored)
 		} else {
 			seg = gfxSegment(msg)
 		}
@@ -259,7 +267,7 @@ func (g *gfxHandler) handlePDU(cmd uint16, body []byte) error {
 				flags = binary.LittleEndian.Uint32(data)
 			}
 			// Prefer 10.0, then 8.1, then 8.0: none of them require
-			// AVC, which we don't implement.
+			// AVC, which only a desktop with its own H.264 has.
 			rank := map[uint32]int{gfxCapVersion8: 1, gfxCapVersion81: 2, gfxCapVersion10: 3}
 			if rank[v] > rank[best] {
 				best, bestFlags = v, flags
@@ -270,12 +278,23 @@ func (g *gfxHandler) handlePDU(cmd uint16, body []byte) error {
 			return nil // nothing we support; stay on legacy bitmap updates
 		}
 		flags := bestFlags & 0x3 // THINCLIENT | SMALL_CACHE
+		_, avc := g.c.desk.(H264Source)
+		avc = avc && !g.c.s.exp("noavc")
 		switch best {
+		case gfxCapVersion8:
+			avc = false
 		case gfxCapVersion81:
-			// Don't enable AVC420 (0x10).
+			avc = avc && bestFlags&gfxCapsAVC420 != 0
+			if avc {
+				flags |= gfxCapsAVC420
+			}
 		case gfxCapVersion10:
-			flags |= gfxCapsAVCDisable
+			avc = avc && bestFlags&gfxCapsAVCDisable == 0
+			if !avc {
+				flags |= gfxCapsAVCDisable
+			}
 		}
+		g.c.vlogf("gfx: AVC420 = %v", avc)
 		w := &writer{}
 		w.u32(best)
 		w.u32(4)
@@ -284,7 +303,7 @@ func (g *gfxHandler) handlePDU(cmd uint16, body []byte) error {
 			return err
 		}
 		g.mu.Lock()
-		g.capsDone, g.version = true, best
+		g.capsDone, g.version, g.avc = true, best, avc
 		g.mu.Unlock()
 		g.c.poke()
 	case gfxCacheImportOffer:
@@ -307,6 +326,11 @@ func (g *gfxHandler) handlePDU(cmd uint16, body []byte) error {
 		}
 		if t, ok := g.sentAt[id]; ok {
 			rtt := time.Since(t)
+			// The shortest time is the round trip of the link. Longer
+			// ones include the time that frames waited behind others.
+			if g.rtt == 0 || rtt < g.rtt {
+				g.rtt = rtt
+			}
 			g.stRTTSum += rtt
 			g.stRTTMax = max(g.stRTTMax, rtt)
 			g.stAcks++
@@ -322,6 +346,42 @@ func (g *gfxHandler) handlePDU(cmd uint16, body []byte) error {
 		g.c.vlogf("gfx: ignoring command %#x", cmd)
 	}
 	return nil
+}
+
+// h264 reports whether GFX output is in use with AVC420.
+func (g *gfxHandler) h264() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.capsDone && g.avc
+}
+
+// sendH264 sends f as one GFX frame.
+func (g *gfxHandler) sendH264(f *H264Frame) error {
+	g.mu.Lock()
+	id := g.nextFrame
+	g.nextFrame++
+	if !g.sentAny {
+		g.sentAny, g.lastAckAt = true, time.Now()
+		g.lastAcked = id - 1
+	}
+	g.mu.Unlock()
+
+	sw := &writer{b: make([]byte, 0, 64+len(f.Data))}
+	sw.u32(gfxTimestamp(time.Now()))
+	sw.u32(id)
+	pdus := gfxPDU(gfxStartFrame, sw.b)
+	pdus = append(pdus, wireToSurfaceAVC420(f)...)
+	pdus = append(pdus, gfxPDU(gfxEndFrame, binary.LittleEndian.AppendUint32(nil, id))...)
+
+	g.mu.Lock()
+	if g.sentAt == nil {
+		g.sentAt = make(map[uint32]time.Time)
+	}
+	g.sentAt[id] = time.Now()
+	g.stFrames++
+	g.stBytes += len(pdus)
+	g.mu.Unlock()
+	return g.sendBulk(pdus, true)
 }
 
 // active reports whether GFX output is in use, and its generation,
@@ -402,6 +462,32 @@ func (g *gfxHandler) canSend() bool {
 	}
 	inFlight := g.nextFrame - 1 - g.lastAcked
 	return inFlight < gfxMaxInFlight || time.Since(g.lastAckAt) > gfxAckTimeout
+}
+
+// h264AckSlack is how long, beyond two round trips, the oldest H.264
+// frame may wait for its acknowledgement before the server stops sending.
+const h264AckSlack = 100 * time.Millisecond
+
+// canSendH264 is canSend for an H.264 stream. The frames come at the rate
+// of the encoder, and each one changes the one before, so the server
+// can't send fewer of them, as it does with captured frames. A limit of
+// gfxMaxInFlight frames would hold a 60 Hz stream back on any link with
+// a round trip above 50ms. The limit is on time instead: the server
+// sends while the acknowledgements come about one round trip behind, and
+// stops when the client falls further back. The round trip is the
+// shortest one seen: an average grows with the backlog, and the limit
+// with it.
+func (g *gfxHandler) canSendH264() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.sentAny || g.suspendAck {
+		return true
+	}
+	oldest, ok := g.sentAt[g.lastAcked+1]
+	if !ok {
+		return true // nothing waits for an acknowledgement
+	}
+	return time.Since(oldest) < 2*g.rtt+h264AckSlack || time.Since(g.lastAckAt) > gfxAckTimeout
 }
 
 // rfxThreshold is the planar-encoded size, as a fraction of the raw

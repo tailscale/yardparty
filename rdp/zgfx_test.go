@@ -150,7 +150,7 @@ func TestZGFXRoundTrip(t *testing.T) {
 			}
 		}
 		prevMsg = msg
-		enc := z.segment(msg)
+		enc := z.segment(msg, false)
 		got := d.decode(t, enc)
 		if !bytes.Equal(got, msg) {
 			t.Fatalf("message %d (kind %d): round trip mismatch (got %d bytes, want %d)", i, i%5, len(got), len(msg))
@@ -168,7 +168,7 @@ func TestZGFXMatchLengths(t *testing.T) {
 	for _, n := range []int{4, 7, 8, 15, 16, 100, 1000, 5000, 20000, 40000, 65535} {
 		msg := append([]byte{byte(n)}, bytes.Repeat([]byte{0xAB}, n)...)
 		msg = msg[:min(len(msg), zgfxMaxSegment)]
-		got := d.decode(t, z.segment(msg))
+		got := d.decode(t, z.segment(msg, false))
 		if !bytes.Equal(got, msg) {
 			t.Fatalf("run of %d: mismatch", n)
 		}

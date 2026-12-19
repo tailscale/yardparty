@@ -53,7 +53,7 @@ func BenchmarkZGFXPlanarFrame(b *testing.B) {
 	for b.Loop() {
 		z := newZGFX()
 		out = 0
-		splitGFX(pdus, func(msg []byte) { out += len(z.segment(msg)) })
+		splitGFX(pdus, func(msg []byte) { out += len(z.segment(msg, false)) })
 	}
 	b.ReportMetric(100*float64(out)/float64(len(pdus)), "%size")
 }

@@ -626,6 +626,7 @@ func (c *conn) frameLoop(ctx context.Context) error {
 	}
 	var prev *Frame
 	var lastClipPoll time.Time
+	var pump *h264Pump
 	gfxGen := -1
 	start := time.Now()
 	t := time.NewTicker(interval)
@@ -653,7 +654,15 @@ func (c *conn) frameLoop(ctx context.Context) error {
 		if c.gfx != nil && !gfxOn && time.Since(start) < 3*time.Second {
 			throttled = true
 		}
-		if !suppressed && !throttled && !c.s.exp("noframes") {
+		if pump == nil && gfxOn && c.gfx.h264() {
+			pump = newH264Pump(ctx, c.desk.(H264Source), c.poke)
+		}
+		if pump != nil {
+			if err := c.forwardH264(pump, suppressed, refresh, &gfxGen); err != nil {
+				return err
+			}
+			throttled = !c.gfx.canSendH264()
+		} else if !suppressed && !throttled && !c.s.exp("noframes") {
 			if refresh {
 				prev = nil
 			}
@@ -717,6 +726,51 @@ func (c *conn) frameLoop(ctx context.Context) error {
 		case <-ackWake:
 		}
 	}
+}
+
+// forwardH264 sends the frames in p's queue, while the client's
+// acknowledgements keep up. gen is the generation of the surface that has
+// the picture so far.
+func (c *conn) forwardH264(p *h264Pump, suppressed, refresh bool, gen *int) error {
+	p.setPaused(suppressed)
+	if suppressed {
+		return nil
+	}
+	if refresh {
+		p.restart()
+	}
+	for c.gfx.canSendH264() {
+		f, err := p.next()
+		if err != nil {
+			return fmt.Errorf("h264: %w", err)
+		}
+		if f == nil {
+			return nil
+		}
+		if f.Width != c.sp.width || f.Height != c.sp.height {
+			c.vlogf("desktop size changed from %dx%d to %dx%d; resetting graphics", c.sp.width, c.sp.height, f.Width, f.Height)
+			c.sp.width, c.sp.height = f.Width, f.Height
+		}
+		if err := c.gfx.ensureSurface(f.Width, f.Height); err != nil {
+			p.release(f)
+			return err
+		}
+		if _, g := c.gfx.active(); g != *gen {
+			*gen = g
+			if !f.Key {
+				// A new surface has no picture for the frame to change.
+				p.release(f)
+				p.restart()
+				continue
+			}
+		}
+		err = c.gfx.sendH264(f)
+		p.release(f)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resize changes the session's desktop size with a Deactivation-Reactivation

@@ -182,7 +182,8 @@ untested.
   with AVC_DISABLED (or 8.1/8.0 without AVC420), then send
   ResetGraphics (its PDU is always exactly 340 bytes), CreateSurface
   and MapSurfaceToOutput, then frames: StartFrame, WireToSurface1
-  tiles, EndFrame.
+  tiles, EndFrame. A desktop with its own H.264 stream is the one case
+  where we confirm AVC (see "H.264 from the desktop" below).
 * Every server-to-client GFX message must be wrapped in
   RDP_SEGMENTED_DATA (0xE0 single or 0xE1 multipart, segments up to
   65535 bytes) with an RDP8 bulk header byte; 0x04 (RDP8, not
@@ -227,6 +228,42 @@ untested.
   frames for up to 3s while a GFX-capable client completes the GFX
   handshake. (That session's earlyCapabilityFlags were 0x7ad, without
   RNS_UD_CS_WANT_32BPP_SESSION; earlier sessions sent 0x7af.)
+
+### H.264 from the desktop (AVC420)
+
+* A desktop that implements rdp.H264Source (a KVM with a hardware
+  encoder, for example) gets its stream forwarded in WireToSurface1
+  PDUs with codec AVC420: one access unit per frame, one region for the
+  whole surface. The server never encodes or decodes H.264.
+* A client says that it decodes AVC420 with the AVC420 flag in caps
+  8.1 (FreeRDP with /gfx:AVC420) or by leaving AVC_DISABLED out of caps
+  10.0 (mstsc). mstsc of Windows Server 2022 decodes it without the
+  Media Foundation feature installed.
+* The xfreerdp3 of Ubuntu 24.04 is built without H.264 (WITH_GFX_H264
+  is OFF in /buildconfig), so it gets Capture's frames. A build with
+  -DWITH_FFMPEG=ON decodes it.
+* Each frame must be exactly one access unit. Two pictures in one frame
+  make FreeRDP (libavcodec) lose one, and every picture up to the next
+  key frame is then wrong.
+* [MS-RDPEGFX] 3.3.8.3.1 has the pictures as BT.709 full range. FreeRDP
+  and mstsc showed an x264 stream with no colour description (BT.601,
+  limited range) with the same wrong colours. A stream whose VUI says
+  limited range was not tried.
+* H.264 doesn't compress further, so these PDUs skip the ZGFX match
+  search and go out as stored segments. They are still part of the
+  history.
+* Frames can't be dropped one at a time. When the client falls behind
+  by 30 frames, or asks for no output and then wants it again, the
+  server drops what waits and asks the desktop for a key frame.
+* The limit of 3 frames without an acknowledgement is too low for
+  H.264: at 60 frames a second it holds the stream back on a round trip
+  above 50ms, and with 100ms the queue filled and the server asked for
+  a key frame about once a second. For H.264 the limit is the age of
+  the oldest frame without an acknowledgement: two round trips plus
+  100ms, where the round trip is the shortest one seen. (With a
+  smoothed round trip the limit grew with the backlog.) Tried with
+  netem on loopback: 60 frames a second with a 100ms round trip, and
+  with 300ms after about 10 seconds of key frame requests.
 
 ### Bulk compression (ZGFX) and lag on slow links
 

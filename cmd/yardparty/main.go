@@ -49,6 +49,7 @@ var (
 	captureMode = flag.String("capture", "auto", "screen capture method on Windows: auto (Desktop Duplication, falling back to GDI) or gdi")
 	debugListen = flag.String("debug-listen", "", "if non-empty, a loopback address to serve Go pprof debug handlers on")
 	synthSize   = flag.String("synth-size", "1280x800", "with --synth, the desktop size")
+	synthH264   = flag.Bool("synth-h264", false, "with --synth, the desktop has an H.264 stream of its screen (testing)")
 	tsUsers     = flag.String("tailscale-users", "", "comma-separated Tailscale login names allowed to connect from Tailscale peers without other credentials")
 	expFlag     = flag.String("exp", "", "comma-separated debugging experiments")
 	spiceAddr   = flag.String("spice", "", "if non-empty, serve the display of the SPICE server at this host:port (such as a QEMU VM's console) instead of this machine's screen; a SPICE password, if needed, comes from $YARDPARTY_SPICE_PASSWORD")
@@ -123,6 +124,9 @@ var defaultExp string
 func newSynthDesktop() (rdp.Desktop, error) {
 	w, h := 1280, 800
 	fmt.Sscanf(*synthSize, "%dx%d", &w, &h)
+	if *synthH264 {
+		return synth.NewH264(w, h), nil
+	}
 	d := synth.New(w, h)
 	if *synthResize > 0 {
 		go func() {
