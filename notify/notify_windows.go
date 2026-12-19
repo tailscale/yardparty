@@ -28,6 +28,8 @@ const (
 	lwaAlpha           = 0x00000002
 	wdaExcludeFromCap  = 0x00000011
 	swShowNoActivate   = 4
+	swpNoZOrder        = 0x0004
+	swpNoActivate      = 0x0010
 	htTransparent      = ^uintptr(0) // (LRESULT)-1
 	maNoActivateAndEat = 4
 
@@ -36,6 +38,7 @@ const (
 	wmClose         = 0x0010
 	wmEraseBkgnd    = 0x0014
 	wmMouseActivate = 0x0021
+	wmDisplayChange = 0x007E
 	wmNCHitTest     = 0x0084
 	wmTimer         = 0x0113
 	wmBannerUpdate  = 0x8001 // WM_APP + 1
@@ -224,20 +227,10 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 	}
 
 	dpi := screenDPI()
-	scale := func(px int32) int32 { return (px*dpi + 48) / 96 }
-
-	screenW := getSystemMetrics(smCXScreen)
-	if screenW <= 0 {
+	if getSystemMetrics(smCXScreen) <= 0 {
 		ready <- fmt.Errorf("no screen available")
 		return
 	}
-	winW := scale(330)
-	winH := scale(62)
-	if winW > screenW-scale(32) {
-		winW = max(scale(200), screenW-scale(32))
-	}
-	x := (screenW - winW) / 2
-	y := scale(10)
 
 	// WS_EX_LAYERED | WS_EX_TRANSPARENT makes the window click-through so
 	// neither local nor remote mouse clicks can interact with or dismiss it.
@@ -246,7 +239,7 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 		bannerClassName,
 		nil,
 		wsPopup,
-		x, y, winW, winH,
+		0, 0, 0, 0,
 		0, 0, hInst, 0,
 	)
 	if err != nil {
@@ -265,13 +258,7 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 		_ = setWindowDisplayAffinity(hwnd, wdaExcludeFromCap)
 	}
 
-	rad := scale(16)
-	if rgn := createRoundRectRgn(0, 0, winW+1, winH+1, rad, rad); rgn != 0 {
-		// On success Windows owns rgn; only delete it if SetWindowRgn fails.
-		if setWindowRgn(hwnd, rgn, true) == 0 {
-			deleteObject(rgn)
-		}
-	}
+	placeBanner(hwnd, dpi)
 
 	state := &bannerState{
 		title:   titleU16,
@@ -301,6 +288,28 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 		}
 		translateMessage(&m)
 		dispatchMessage(&m)
+	}
+}
+
+// placeBanner sizes the banner window hwnd for dpi
+// and centers it at the top of the primary screen.
+func placeBanner(hwnd uintptr, dpi int32) {
+	scale := func(px int32) int32 { return (px*dpi + 48) / 96 }
+
+	screenW := getSystemMetrics(smCXScreen)
+	winW := scale(330)
+	winH := scale(62)
+	if winW > screenW-scale(32) {
+		winW = max(scale(200), screenW-scale(32))
+	}
+	setWindowPos(hwnd, 0, (screenW-winW)/2, scale(10), winW, winH, swpNoZOrder|swpNoActivate)
+
+	rad := scale(16)
+	if rgn := createRoundRectRgn(0, 0, winW+1, winH+1, rad, rad); rgn != 0 {
+		// On success Windows owns rgn; only delete it if SetWindowRgn fails.
+		if setWindowRgn(hwnd, rgn, true) == 0 {
+			deleteObject(rgn)
+		}
 	}
 }
 
@@ -378,6 +387,16 @@ func bannerWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmClose:
 		// Ignore external close requests so the warning cannot be dismissed
 		// until the observation session actually ends.
+		return 0
+	case wmDisplayChange:
+		// The screen resolution changed, as it does when a remote client
+		// resizes the desktop.
+		bannerMu.Lock()
+		st := bannerWindows[hwnd]
+		bannerMu.Unlock()
+		if st != nil {
+			placeBanner(hwnd, st.dpi)
+		}
 		return 0
 	case wmBannerUpdate:
 		invalidateRect(hwnd, nil, false)
