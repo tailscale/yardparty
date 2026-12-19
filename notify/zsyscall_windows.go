@@ -79,6 +79,7 @@ var (
 	procSetThreadDesktop           = moduser32.NewProc("SetThreadDesktop")
 	procSetTimer                   = moduser32.NewProc("SetTimer")
 	procSetWindowDisplayAffinity   = moduser32.NewProc("SetWindowDisplayAffinity")
+	procSetWindowPos               = moduser32.NewProc("SetWindowPos")
 	procSetWindowRgn               = moduser32.NewProc("SetWindowRgn")
 	procShowWindow                 = moduser32.NewProc("ShowWindow")
 	procTranslateMessage           = moduser32.NewProc("TranslateMessage")
@@ -319,6 +320,12 @@ func setWindowDisplayAffinity(hwnd uintptr, affinity uint32) (err error) {
 	if uint32(r1) == 0 {
 		err = errnoErr(e1)
 	}
+	return
+}
+
+func setWindowPos(hwnd uintptr, after uintptr, x int32, y int32, w int32, h int32, flags uint32) (ok bool) {
+	r0, _, _ := syscall.SyscallN(procSetWindowPos.Addr(), uintptr(hwnd), uintptr(after), uintptr(x), uintptr(y), uintptr(w), uintptr(h), uintptr(flags))
+	ok = uint32(r0) != 0
 	return
 }
 

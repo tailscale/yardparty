@@ -44,6 +44,7 @@ package notify
 //sys setThreadDesktop(h uintptr) (ok bool) = user32.SetThreadDesktop
 //sys setTimer(hwnd uintptr, id uintptr, elapseMS uint32, fn uintptr) (ret uintptr) = user32.SetTimer
 //sys setWindowDisplayAffinity(hwnd uintptr, affinity uint32) (err error) = user32.SetWindowDisplayAffinity
+//sys setWindowPos(hwnd uintptr, after uintptr, x int32, y int32, w int32, h int32, flags uint32) (ok bool) = user32.SetWindowPos
 //sys setWindowRgn(hwnd uintptr, rgn uintptr, redraw bool) (ret int32) = user32.SetWindowRgn
 //sys showWindow(hwnd uintptr, cmdShow int32) (wasVisible bool) = user32.ShowWindow
 //sys translateMessage(msg *msgT) (ok bool) = user32.TranslateMessage

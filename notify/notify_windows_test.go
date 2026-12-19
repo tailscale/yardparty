@@ -11,6 +11,8 @@ import (
 	"unsafe"
 )
 
+var procGetWindowRect = user32.NewProc("GetWindowRect")
+
 // SetExcludeFromCaptureForTest toggles WDA_EXCLUDEFROMCAPTURE for tests
 // that intentionally capture the banner's pixels on the desktop.
 func SetExcludeFromCaptureForTest(t *testing.T, v bool) {
@@ -111,4 +113,42 @@ func TestObserveBanner(t *testing.T) {
 	if hwndAfterB2 != 0 {
 		t.Fatalf("activeBanner = %#x after closing all observers, want 0", hwndAfterB2)
 	}
+}
+
+// TestBannerDisplayChange checks that the banner returns to the top center
+// of the screen when the display resolution changes.
+func TestBannerDisplayChange(t *testing.T) {
+	b, err := Observe(Notice{Message: "192.168.1.206"})
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	defer b.Close()
+
+	bannerMu.Lock()
+	hwnd := activeBanner
+	bannerMu.Unlock()
+
+	bannerRect := func() (rc rect) {
+		procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+		return rc
+	}
+	want := bannerRect()
+	if screenW := getSystemMetrics(smCXScreen); want.Left+want.Right != screenW {
+		t.Fatalf("banner spans %d to %d and is not centered on a screen %d wide", want.Left, want.Right, screenW)
+	}
+
+	// Stand in for a resolution change by moving the window away.
+	setWindowPos(hwnd, 0, 0, 300, want.Right-want.Left, want.Bottom-want.Top, swpNoZOrder|swpNoActivate)
+	if got := bannerRect(); got == want {
+		t.Fatal("banner did not move")
+	}
+	postMessage(hwnd, wmDisplayChange, 0, 0)
+
+	var got rect
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if got = bannerRect(); got == want {
+			return
+		}
+	}
+	t.Fatalf("banner is at %+v after WM_DISPLAYCHANGE, want %+v", got, want)
 }
