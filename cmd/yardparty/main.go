@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -173,7 +174,12 @@ func serve(newDesktop func() (rdp.Desktop, error)) error {
 					return nil, err
 				}
 				if !*useSynth && *spiceAddr == "" {
-					if obs := startObserve(d, ci, who); obs != nil {
+					obs, err := startObserve(d, ci, who)
+					if err != nil {
+						d.Close()
+						return nil, fmt.Errorf("observation banner: %w", err)
+					}
+					if obs != nil {
 						obsMu.Lock()
 						obsByConn[ci] = obs
 						obsMu.Unlock()
@@ -235,24 +241,31 @@ func authorize(ci *rdp.ConnInfo) (string, error) {
 	return "", authenticate(ci)
 }
 
-func startObserve(d rdp.Desktop, ci *rdp.ConnInfo, tsUser string) io.Closer {
+// startObserve displays the observation banner for a new session on d.
+// It returns an error if the banner cannot be displayed,
+// and a nil io.Closer on platforms that have no banner.
+func startObserve(d rdp.Desktop, ci *rdp.ConnInfo, tsUser string) (io.Closer, error) {
 	n := notify.Notice{Message: peerLabel(ci, tsUser)}
-	var (
-		obs io.Closer
-		err error
-	)
 	if ob, ok := d.(deskipc.Observer); ok {
-		obs, err = ob.Observe(n)
-	} else {
-		obs, err = notify.Observe(n)
+		return ob.Observe(n)
 	}
-	if err != nil {
+	b, err := notify.Observe(n)
+	if errors.Is(err, errors.ErrUnsupported) {
 		if *verbose {
 			log.Printf("notify: %v", err)
 		}
-		return nil
+		return nil, nil
 	}
-	return obs
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		// The banner is displayed by this process,
+		// so exiting is what ends the sessions it stands for.
+		<-b.Lost()
+		log.Fatal("observation banner lost")
+	}()
+	return b, nil
 }
 
 func peerLabel(ci *rdp.ConnInfo, tsUser string) string {
