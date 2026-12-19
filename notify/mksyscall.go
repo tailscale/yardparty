@@ -32,6 +32,8 @@ package notify
 //sys getDC(hwnd uintptr) (hdc uintptr) = user32.GetDC
 //sys getMessage(msg *msgT, hwnd uintptr, filterMin uint32, filterMax uint32) (ret int32) = user32.GetMessageW
 //sys getSystemMetrics(index int32) (n int32) = user32.GetSystemMetrics
+//sys getThreadDesktop(tid uint32) (h uintptr) = user32.GetThreadDesktop
+//sys getUserObjectInformation(h uintptr, index int32, info *uint16, size uint32, needed *uint32) (ok bool) = user32.GetUserObjectInformationW
 //sys invalidateRect(hwnd uintptr, rc *rect, erase bool) (ok bool) = user32.InvalidateRect
 //sys openInputDesktop(flags uint32, inherit bool, access uint32) (h uintptr) = user32.OpenInputDesktop
 //sys postMessage(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (ok bool) = user32.PostMessageW
@@ -40,6 +42,7 @@ package notify
 //sys releaseDC(hwnd uintptr, hdc uintptr) (ret int32) = user32.ReleaseDC
 //sys setLayeredWindowAttributes(hwnd uintptr, key uint32, alpha byte, flags uint32) (ok bool) = user32.SetLayeredWindowAttributes
 //sys setThreadDesktop(h uintptr) (ok bool) = user32.SetThreadDesktop
+//sys setTimer(hwnd uintptr, id uintptr, elapseMS uint32, fn uintptr) (ret uintptr) = user32.SetTimer
 //sys setWindowDisplayAffinity(hwnd uintptr, affinity uint32) (err error) = user32.SetWindowDisplayAffinity
 //sys setWindowRgn(hwnd uintptr, rgn uintptr, redraw bool) (ret int32) = user32.SetWindowRgn
 //sys showWindow(hwnd uintptr, cmdShow int32) (wasVisible bool) = user32.ShowWindow

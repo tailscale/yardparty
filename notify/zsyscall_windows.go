@@ -67,6 +67,8 @@ var (
 	procGetDC                      = moduser32.NewProc("GetDC")
 	procGetMessageW                = moduser32.NewProc("GetMessageW")
 	procGetSystemMetrics           = moduser32.NewProc("GetSystemMetrics")
+	procGetThreadDesktop           = moduser32.NewProc("GetThreadDesktop")
+	procGetUserObjectInformationW  = moduser32.NewProc("GetUserObjectInformationW")
 	procInvalidateRect             = moduser32.NewProc("InvalidateRect")
 	procOpenInputDesktop           = moduser32.NewProc("OpenInputDesktop")
 	procPostMessageW               = moduser32.NewProc("PostMessageW")
@@ -75,6 +77,7 @@ var (
 	procReleaseDC                  = moduser32.NewProc("ReleaseDC")
 	procSetLayeredWindowAttributes = moduser32.NewProc("SetLayeredWindowAttributes")
 	procSetThreadDesktop           = moduser32.NewProc("SetThreadDesktop")
+	procSetTimer                   = moduser32.NewProc("SetTimer")
 	procSetWindowDisplayAffinity   = moduser32.NewProc("SetWindowDisplayAffinity")
 	procSetWindowRgn               = moduser32.NewProc("SetWindowRgn")
 	procShowWindow                 = moduser32.NewProc("ShowWindow")
@@ -235,6 +238,18 @@ func getSystemMetrics(index int32) (n int32) {
 	return
 }
 
+func getThreadDesktop(tid uint32) (h uintptr) {
+	r0, _, _ := syscall.SyscallN(procGetThreadDesktop.Addr(), uintptr(tid))
+	h = uintptr(r0)
+	return
+}
+
+func getUserObjectInformation(h uintptr, index int32, info *uint16, size uint32, needed *uint32) (ok bool) {
+	r0, _, _ := syscall.SyscallN(procGetUserObjectInformationW.Addr(), uintptr(h), uintptr(index), uintptr(unsafe.Pointer(info)), uintptr(size), uintptr(unsafe.Pointer(needed)))
+	ok = uint32(r0) != 0
+	return
+}
+
 func invalidateRect(hwnd uintptr, rc *rect, erase bool) (ok bool) {
 	var _p0 uint32
 	if erase {
@@ -290,6 +305,12 @@ func setLayeredWindowAttributes(hwnd uintptr, key uint32, alpha byte, flags uint
 func setThreadDesktop(h uintptr) (ok bool) {
 	r0, _, _ := syscall.SyscallN(procSetThreadDesktop.Addr(), uintptr(h))
 	ok = uint32(r0) != 0
+	return
+}
+
+func setTimer(hwnd uintptr, id uintptr, elapseMS uint32, fn uintptr) (ret uintptr) {
+	r0, _, _ := syscall.SyscallN(procSetTimer.Addr(), uintptr(hwnd), uintptr(id), uintptr(elapseMS), uintptr(fn))
+	ret = uintptr(r0)
 	return
 }
 

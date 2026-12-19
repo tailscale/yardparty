@@ -37,12 +37,14 @@ const (
 	wmEraseBkgnd    = 0x0014
 	wmMouseActivate = 0x0021
 	wmNCHitTest     = 0x0084
+	wmTimer         = 0x0113
 	wmBannerUpdate  = 0x8001 // WM_APP + 1
 	wmBannerDestroy = 0x8002 // WM_APP + 2
 
 	smCXScreen   = 0
 	logPixelsX   = 88
 	genericAll   = 0x10000000
+	uoiName      = 2
 	psSolid      = 0
 	transparent  = 1
 	fwNormal     = 400
@@ -186,9 +188,10 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 	runtime.LockOSThread()
 
 	// Switch to the active input desktop on a best-effort basis so
-	// notifications shown from a SYSTEM console-session helper follow desktop
-	// switches.
+	// notifications shown from a SYSTEM console-session helper appear on
+	// the desktop the user is looking at, such as the lock screen.
 	var hDesk uintptr
+	origDesk := getThreadDesktop(windows.GetCurrentThreadId())
 	if h := openInputDesktop(0, false, genericAll); h != 0 {
 		if setThreadDesktop(h) {
 			hDesk = h
@@ -197,7 +200,12 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 		}
 	}
 	if hDesk != 0 {
-		defer closeDesktop(hDesk)
+		// A desktop handle cannot be closed while a thread is using it,
+		// so switch back first. That works once the window is gone.
+		defer func() {
+			setThreadDesktop(origDesk)
+			closeDesktop(hDesk)
+		}()
 	}
 
 	hInst := getModuleHandle(nil)
@@ -280,11 +288,71 @@ func runBanner(titleU16, msgU16 []uint16, ready chan<- error, done chan struct{}
 	updateWindow(hwnd)
 	ready <- nil
 
+	// A window cannot move to another desktop,
+	// so check periodically whether the input desktop has changed.
+	deskName := desktopName(getThreadDesktop(windows.GetCurrentThreadId()))
+	setTimer(hwnd, 1, 500, 0)
+
 	var m msgT
 	for getMessage(&m, 0, 0, 0) > 0 {
+		if m.message == wmTimer && m.hwnd == hwnd {
+			followInputDesktop(hwnd, deskName)
+			continue
+		}
 		translateMessage(&m)
 		dispatchMessage(&m)
 	}
+}
+
+// followInputDesktop replaces the banner window hwnd,
+// which is on the desktop named deskName,
+// with a new one on the input desktop if that is a different desktop,
+// as happens when the session is locked or unlocked or a UAC prompt appears.
+// It must be called on the thread that owns hwnd.
+func followInputDesktop(hwnd uintptr, deskName string) {
+	h := openInputDesktop(0, false, genericAll)
+	if h == 0 {
+		// Typically access denied: the input desktop is Winlogon
+		// and the process is not running as SYSTEM.
+		return
+	}
+	inputName := desktopName(h)
+	closeDesktop(h)
+	if inputName == deskName {
+		return
+	}
+
+	// applyNotice runs with regMu held and may be waiting for this thread
+	// to destroy hwnd. If so, leave the window alone.
+	if !regMu.TryLock() {
+		return
+	}
+	defer regMu.Unlock()
+
+	bannerMu.Lock()
+	st := bannerWindows[hwnd]
+	isActive := activeBanner == hwnd
+	bannerMu.Unlock()
+	if !isActive || st == nil {
+		return
+	}
+
+	// The new banner's thread attaches to the input desktop
+	// and takes over as the active banner.
+	ready := make(chan error, 1)
+	go runBanner(st.title, st.message, ready, make(chan struct{}))
+	if <-ready == nil {
+		destroyWindow(hwnd)
+	}
+}
+
+func desktopName(h uintptr) string {
+	var buf [256]uint16
+	var needed uint32
+	if !getUserObjectInformation(h, uoiName, &buf[0], uint32(unsafe.Sizeof(buf)), &needed) {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:])
 }
 
 func screenDPI() int32 {
