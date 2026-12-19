@@ -393,7 +393,9 @@ untested.
   capture/input agent (package deskipc over inherited anonymous pipes),
   so a helper restart on a console session change doesn't drop RDP
   connections: the service's proxy desktop serves the last frame until
-  the new helper connects, then pulls a full frame from it.
+  the new helper connects, then pulls a full frame from it. The helper
+  also displays the observation banner, so a connection ends if no helper
+  displaying it is back within 15 seconds.
 * Verified on the test host with the macOS Windows App: signing out and
   back in (a new console session, so a new helper) keeps the RDP
   connection open.

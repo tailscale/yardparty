@@ -132,6 +132,15 @@ func TestHubSwitch(t *testing.T) {
 		t.Fatalf("capture without helper = %p, %v; want last frame", f2, err)
 	}
 
+	// But only for so long, as nothing displays the banner meanwhile.
+	p := desk.(*proxy)
+	lostAt := p.lostAt
+	p.lostAt = lostAt.Add(-helperWait)
+	if _, err := desk.Capture(); err == nil {
+		t.Fatal("capture succeeded long after the helper went away")
+	}
+	p.lostAt = lostAt
+
 	// A new helper with a different size takes over.
 	d2, _ := start(160, 100)
 	d2.ToggleSize() // 160 isn't 1280, so this switches to 1280x800

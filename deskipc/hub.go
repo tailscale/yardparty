@@ -18,13 +18,16 @@ import (
 // A Hub holds the current Client (the connection to the current helper
 // process) and hands out rdp.Desktops that keep working across helper
 // changes. While no helper is connected, desktops keep returning their
-// last frame, so RDP connections survive the gap.
+// last frame for up to helperWait, so RDP connections survive the gap.
+// The helper also displays the observation banner, so a desktop that has
+// had no helper for longer than that fails, which ends its RDP connection.
 type Hub struct {
 	mu        sync.Mutex
 	cur       *Client
 	gen       uint64        // incremented on each Set
 	wake      chan struct{} // closed and replaced on each Set
 	observers []*hubObserver
+	noticeGen uint64 // generation of the client that displays the observers' banner
 
 	// noticeMu serializes SetNotice RPCs so a re-apply goroutine started by
 	// Set cannot deliver a stale notice after a concurrent Close cleared it.
@@ -38,6 +41,12 @@ type hubObserver struct {
 	notice notify.Notice
 	closed bool
 }
+
+// helperWait is how long a desktop or banner waits for a helper to connect,
+// and so the longest an RDP connection goes on without its banner.
+const helperWait = 15 * time.Second
+
+var errNoHelper = errors.New("no desktop helper available")
 
 // NewHub returns an empty Hub.
 func NewHub() *Hub {
@@ -56,7 +65,11 @@ func (h *Hub) Set(c *Client) {
 	hasObs := len(h.observers) > 0
 	h.mu.Unlock()
 	if c != nil && hasObs {
-		go h.syncNotice(c)
+		go func() {
+			if err := h.syncNotice(c); err != nil {
+				c.Close() // do not serve a desktop without its banner
+			}
+		}()
 	}
 }
 
@@ -75,18 +88,32 @@ func (h *Hub) syncNotice(target *Client) error {
 	notice := h.combinedNoticeLocked()
 	h.mu.Unlock()
 	if c == nil {
+		if notice != nil {
+			return errNoHelper
+		}
 		return nil
 	}
-	return c.SetNotice(notice)
+	if err := c.SetNotice(notice); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if h.cur == c && h.noticeGen != h.gen {
+		h.noticeGen = h.gen
+		close(h.wake) // c is usable now
+		h.wake = make(chan struct{})
+	}
+	h.mu.Unlock()
+	return nil
 }
 
-// current returns the current client (nil if none or broken) and its
-// generation.
+// current returns the current client and its generation.
+// The client is nil if there is none, it is broken,
+// or it does not display the observers' banner yet.
 func (h *Hub) current() (*Client, uint64, chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	c := h.cur
-	if c != nil && c.Broken() {
+	if c != nil && (c.Broken() || len(h.observers) > 0 && h.noticeGen != h.gen) {
 		c = nil
 	}
 	return c, h.gen, h.wake
@@ -114,10 +141,13 @@ func (h *Hub) NewDesktop() (rdp.Desktop, error) {
 }
 
 // Observe displays a persistent observation banner on the helper's
-// interactive desktop until the returned io.Closer is closed. If the
-// helper restarts while the observation is active, the banner is
-// automatically re-applied to the new helper.
+// interactive desktop until the returned io.Closer is closed.
+// It fails if the banner cannot be displayed,
+// including when no helper connects in time.
 func (h *Hub) Observe(n notify.Notice) (io.Closer, error) {
+	if c, _ := h.waitClient(helperWait); c == nil {
+		return nil, errNoHelper
+	}
 	obs := &hubObserver{hub: h, notice: n}
 	h.mu.Lock()
 	h.observers = append(h.observers, obs)
@@ -171,6 +201,7 @@ type proxy struct {
 
 	mu      sync.Mutex // guards the fields below
 	gen     uint64     // generation of the client mirror came from
+	lostAt  time.Time  // when captures started failing; zero if they work
 	mirror  *rdp.Frame
 	shape   *rdp.PointerShape
 	clipSeq uint32
@@ -181,30 +212,35 @@ func (p *proxy) Capture() (*rdp.Frame, error) {
 	defer p.mu.Unlock()
 	wait := time.Duration(0)
 	if p.mirror == nil {
-		wait = 15 * time.Second // nothing to show yet
+		wait = helperWait // nothing to show yet
 	}
-	c, gen := p.hub.waitClient(wait)
-	if c == nil {
-		if p.mirror != nil {
-			p.mirror.DirtyValid, p.mirror.Dirty = true, nil // unchanged
-			return p.mirror, nil
+	var f *rdp.Frame
+	err := errNoHelper
+	if c, gen := p.hub.waitClient(wait); c != nil {
+		if gen != p.gen {
+			// A new helper has no state for our view, so its first capture
+			// sends every tile, overwriting the mirror.
+			p.gen = gen
+			p.shape = nil
 		}
-		return nil, errors.New("no desktop helper available")
+		f, err = c.CaptureInto(p.view, p.mirror)
 	}
-	if gen != p.gen {
-		// A new helper has no state for our view, so its first capture
-		// sends every tile, overwriting the mirror.
-		p.gen = gen
-		p.shape = nil
-	}
-	f, err := c.CaptureInto(p.view, p.mirror)
 	if err != nil {
-		if p.mirror != nil {
-			p.mirror.DirtyValid, p.mirror.Dirty = true, nil // unchanged
-			return p.mirror, nil
+		// Keep showing the last frame while a helper is being replaced,
+		// such as on a console session change, but not for long:
+		// nothing displays the banner meanwhile.
+		if p.mirror == nil {
+			return nil, err
 		}
-		return nil, err
+		if p.lostAt.IsZero() {
+			p.lostAt = time.Now()
+		} else if time.Since(p.lostAt) > helperWait {
+			return nil, err
+		}
+		p.mirror.DirtyValid, p.mirror.Dirty, p.mirror.Moves = true, nil, nil // unchanged
+		return p.mirror, nil
 	}
+	p.lostAt = time.Time{}
 	p.mirror = f
 	return f, nil
 }
