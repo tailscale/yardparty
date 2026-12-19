@@ -176,6 +176,14 @@ func Serve(rw io.ReadWriter, desk rdp.Desktop) error {
 		if err != nil {
 			return err
 		}
+		if activeBanner != nil {
+			select {
+			case <-activeBanner.Lost():
+				// Stop serving the desktop, which ends the sessions using it.
+				return errors.New("deskipc: observation banner lost")
+			default:
+			}
+		}
 		resp, err := handle(desk, views, &activeBanner, typ, payload)
 		if err != nil {
 			if werr := writeMsg(w, statusErr, []byte(err.Error())); werr != nil {
