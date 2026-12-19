@@ -19,6 +19,8 @@ peer's identity), with a small command, `cmd/yardparty`, on top.
 * Graphics pipeline (MS-RDPEGFX) with planar, RemoteFX and RemoteFX
   Progressive codecs and ZGFX compression, plus legacy bitmap updates
   for older clients; frame acknowledgement for slow links.
+* H.264 (AVC420) for desktops that come with their own encoder, such as
+  a KVM: the stream is forwarded as it is (`rdp.H264Source`).
 * Cursor shapes, text clipboard in both directions, audio output and
   Display Control (resizing the client window resizes the remote
   desktop, where the platform allows it).

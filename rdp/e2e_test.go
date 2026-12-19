@@ -7,6 +7,7 @@ package rdp_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -155,6 +156,102 @@ func TestFreeRDPEndToEnd(t *testing.T) {
 	}
 	if !cd.closed.Load() {
 		t.Error("Desktop.Close was not called after xfreerdp3 disconnected")
+	}
+}
+
+type h264Desktop struct {
+	*synth.H264
+	captures atomic.Int64
+	frames   atomic.Int64
+}
+
+func (d *h264Desktop) Capture() (*rdp.Frame, error) {
+	d.captures.Add(1)
+	return d.H264.Capture()
+}
+
+func (d *h264Desktop) ReadH264(ctx context.Context) (*rdp.H264Frame, error) {
+	f, err := d.H264.ReadH264(ctx)
+	if err == nil {
+		d.frames.Add(1)
+	}
+	return f, err
+}
+
+// TestFreeRDPH264 connects an xfreerdp3 client that decodes H.264 to a
+// desktop with an H.264 stream, and checks that the client gets the
+// stream and not captured frames. The xfreerdp3 of some distributions is
+// built without H.264; YARDPARTY_TEST_XFREERDP names another one.
+func TestFreeRDPH264(t *testing.T) {
+	xfreerdp := os.Getenv("YARDPARTY_TEST_XFREERDP")
+	if xfreerdp == "" {
+		xfreerdp = "xfreerdp3"
+	}
+	xfreerdp, err := exec.LookPath(xfreerdp)
+	if err != nil {
+		t.Skip("xfreerdp3 not found in PATH")
+	}
+	if cfg, _ := exec.Command(xfreerdp, "/buildconfig").CombinedOutput(); !bytes.Contains(cfg, []byte("WITH_GFX_H264=ON")) {
+		t.Skipf("%s is built without H.264", xfreerdp)
+	}
+	xvfbRun, err := exec.LookPath("xvfb-run")
+	if err != nil {
+		t.Skip("xvfb-run not found in PATH")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	desk := &h264Desktop{H264: synth.NewH264(640, 480)}
+	desk.Interval = 20 * time.Millisecond
+	desk.Logf = t.Logf
+	ended := make(chan struct{}, 1)
+	srv := &rdp.Server{
+		TLSConfig:  &tls.Config{Certificates: []tls.Certificate{selfSignedCert(t)}},
+		NewSession: func(*rdp.ConnInfo) (rdp.Desktop, error) { return desk, nil },
+		OnSessionEnd: func(*rdp.ConnInfo) {
+			select {
+			case ended <- struct{}{}:
+			default:
+			}
+		},
+	}
+	go srv.Serve(ln)
+
+	var clientOut syncBuffer
+	cmd := exec.Command(xvfbRun, "-a", xfreerdp, "/v:"+ln.Addr().String(), "/u:test", "/p:test", "/cert:ignore", "/gfx:AVC420")
+	cmd.Stdout = &clientOut
+	cmd.Stderr = &clientOut
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting xfreerdp3: %v", err)
+	}
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	}()
+
+	// The server reads the stream only as fast as the client
+	// acknowledges frames, so many frames mean that the client decoded
+	// them.
+	deadline := time.Now().Add(15 * time.Second)
+	for desk.frames.Load() < 100 && time.Now().Before(deadline) {
+		select {
+		case <-ended:
+			t.Fatalf("the session ended after %d frames\noutput:\n%s", desk.frames.Load(), clientOut.String())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if n := desk.frames.Load(); n < 100 {
+		t.Fatalf("the client got %d H.264 frames, want 100\noutput:\n%s", n, clientOut.String())
+	}
+	if n := desk.captures.Load(); n != 1 {
+		t.Errorf("Capture was called %d times, want 1 for the size of the session", n)
+	}
+	if desk.KeyFrameRequests() == 0 {
+		t.Error("the server did not ask for a key frame")
 	}
 }
 

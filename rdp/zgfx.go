@@ -103,8 +103,8 @@ func (w *bitWriter) zgfxMatch(distance, length int) {
 
 // compressSegment compresses data (at most zgfxMaxSegment bytes) into
 // an RDP8_BULK_ENCODED_DATA structure, appending it to dst, and adds
-// data to the history.
-func (z *zgfxCompressor) compressSegment(dst, data []byte) []byte {
+// data to the history. With stored set, the data goes out as it is.
+func (z *zgfxCompressor) compressSegment(dst, data []byte, stored bool) []byte {
 	// Make room in the history buffer, dropping the oldest bytes.
 	if len(z.hist)+len(data) > 2*zgfxHistory {
 		drop := len(z.hist) + len(data) - zgfxHistory
@@ -113,6 +113,10 @@ func (z *zgfxCompressor) compressSegment(dst, data []byte) []byte {
 	}
 	start := len(z.hist)
 	z.hist = append(z.hist, data...)
+	if stored {
+		dst = append(dst, zgfxTypeRDP8)
+		return append(dst, data...)
+	}
 	h := z.hist
 	end := len(h)
 
@@ -156,13 +160,17 @@ func (z *zgfxCompressor) compressSegment(dst, data []byte) []byte {
 	return append(dst, byte(unused))
 }
 
-// segment wraps data in RDP_SEGMENTED_DATA, compressing each segment.
-func (z *zgfxCompressor) segment(data []byte) []byte {
+// segment wraps data in RDP_SEGMENTED_DATA, compressing each segment
+// unless stored is set.
+func (z *zgfxCompressor) segment(data []byte, stored bool) []byte {
 	if len(data) <= zgfxMaxSegment {
-		return z.compressSegment([]byte{0xE0}, data)
+		return z.compressSegment(append(make([]byte, 0, 2+len(data)), 0xE0), data, stored)
 	}
 	n := (len(data) + zgfxMaxSegment - 1) / zgfxMaxSegment
 	b := make([]byte, 0, len(data)/2)
+	if stored {
+		b = make([]byte, 0, len(data)+7+5*n)
+	}
 	b = append(b, 0xE1) // MULTIPART
 	b = binary.LittleEndian.AppendUint16(b, uint16(n))
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(data)))
@@ -170,7 +178,7 @@ func (z *zgfxCompressor) segment(data []byte) []byte {
 		seg := data[off:min(off+zgfxMaxSegment, len(data))]
 		sizeAt := len(b)
 		b = append(b, 0, 0, 0, 0)
-		b = z.compressSegment(b, seg)
+		b = z.compressSegment(b, seg, stored)
 		binary.LittleEndian.PutUint32(b[sizeAt:], uint32(len(b)-sizeAt-4))
 	}
 	return b
