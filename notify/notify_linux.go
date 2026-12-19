@@ -6,6 +6,7 @@
 package notify
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/godbus/dbus/v5"
@@ -20,7 +21,8 @@ func applyNotice(n *Notice) error {
 			activeLinuxID = 0
 			return nil
 		}
-		return err
+		// Typically a console or a system service with no desktop session.
+		return fmt.Errorf("%w: %v", errors.ErrUnsupported, err)
 	}
 	obj := conn.Object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
 	if n == nil {
